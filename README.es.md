@@ -58,7 +58,7 @@ Medido en la máquina de desarrollo (un disco C: de 1 TB con 3,8 millones de arc
 | --- | --- |
 | Índice completo de C: | 7,1 s |
 | Datos en pantalla al volver a abrir | 0,87 s |
-| Búsqueda (percentil 95) | 26 ms |
+| Búsqueda (percentil 95), sobre un índice sintético de 1,5 millones de entradas | 26 ms |
 | Un cambio en un archivo aparece | unos 0,2 s |
 
 Lo que queda pendiente es la memoria. En discos con millones de archivos, el índice ocupa unos 110 bytes por entrada (unos 510 MB para 4,8 millones de entradas). Achicarlo es el objetivo de la versión 0.2. Detalles en [`docs/es/Verification.md`](docs/es/Verification.md).
