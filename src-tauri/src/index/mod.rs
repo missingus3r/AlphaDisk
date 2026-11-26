@@ -105,8 +105,9 @@ pub struct Index {
     dir_ord: Vec<u32>,
     totals: Vec<DirTotals>,
     arena: String,
-    /// CSR children built by `finalize` (covers ids < `csr_n`).
-    csr_n: usize,
+    /// Folders that existed at the last `finalize`; `csr_start` has `csr_dirs + 1` slots, one per folder ordinal.
+    /// Folders created later (ordinal >= `csr_dirs`) have their children only in `extra`.
+    csr_dirs: usize,
     csr_start: Vec<u32>,
     csr_list: Vec<u32>,
     /// Children added after the last `finalize`, or moved by `rename`.
@@ -278,7 +279,7 @@ impl Index {
             dir_ord: vec![],
             totals: vec![],
             arena: String::new(),
-            csr_n: 0,
+            csr_dirs: 0,
             csr_start: vec![],
             csr_list: vec![],
             extra: HashMap::new(),
@@ -296,14 +297,27 @@ impl Index {
         bytes.div_ceil(self.unit as u64).min(u32::MAX as u64) as u32
     }
 
+    /// Folder ordinal (index into `totals` and `csr_start`): the only place that reads it.
+    fn dir_ord(&self, id: EntryId) -> Option<u32> {
+        match self.dir_ord.get(id as usize) {
+            Some(&o) if o != NO_DIR => Some(o),
+            _ => None,
+        }
+    }
+
+    /// True once `finalize` (or a load) built the CSR; later changes are live and grow the columns gradually.
+    fn finalized(&self) -> bool {
+        self.csr_dirs > 0
+    }
+
     fn alloc_at(&self, i: usize) -> u64 {
         self.alloc[i] as u64 * self.unit as u64
     }
 
     fn push(&mut self, parent: EntryId, name: &str, size: u64, alloc: u64, mtime: i64, flags: Flags) -> EntryId {
         let id = self.parent.len() as EntryId;
-        // Finalized (`csr_n` set): a live change, so the columns grow a little at a time.
-        let live = self.csr_n > 0;
+        // Finalized: a live change, so the columns grow a little at a time.
+        let live = self.finalized();
         room_str(&mut self.arena, 2 * name.len().min(u16::MAX as usize) + 8, live);
         room(&mut self.parent, 1, live);
         room(&mut self.size, 1, live);
@@ -355,27 +369,32 @@ impl Index {
     /// CSR of the live children of every entry; drops the children added since the last build.
     fn build_children(&mut self) {
         let n = self.parent.len();
-        let mut start = vec![0u32; n + 1];
+        let dirs = self.totals.len();
+        let mut start = vec![0u32; dirs + 1];
+        // A live entry whose parent is not a folder is ignored (it is not listed nor summed).
         for id in 1..n {
             if self.is_live(id as u32) {
-                start[self.parent[id] as usize + 1] += 1;
+                if let Some(o) = self.dir_ord(self.parent[id]) {
+                    start[o as usize + 1] += 1;
+                }
             }
         }
-        for i in 0..n {
+        for i in 0..dirs {
             start[i + 1] += start[i];
         }
         let mut fill = start.clone();
-        let mut list = vec![0u32; start[n] as usize];
+        let mut list = vec![0u32; start[dirs] as usize];
         for id in 1..n {
             if self.is_live(id as u32) {
-                let p = self.parent[id] as usize;
-                list[fill[p] as usize] = id as u32;
-                fill[p] += 1;
+                if let Some(o) = self.dir_ord(self.parent[id]) {
+                    list[fill[o as usize] as usize] = id as u32;
+                    fill[o as usize] += 1;
+                }
             }
         }
         self.csr_start = start;
         self.csr_list = list;
-        self.csr_n = n;
+        self.csr_dirs = dirs;
         self.extra.clear();
     }
 
@@ -384,8 +403,7 @@ impl Index {
         let n = self.parent.len();
         let mut loc: Vec<Option<Category>> = vec![None; self.totals.len()];
         for id in 0..n as u32 {
-            let o = self.dir_ord[id as usize];
-            if o != NO_DIR && self.is_live(id) {
+            if let (Some(o), true) = (self.dir_ord(id), self.is_live(id)) {
                 let l = self.dir_loc(id);
                 loc[o as usize] = l;
                 self.cat[id as usize] = l.unwrap_or(Category::Other) as u8;
@@ -393,11 +411,10 @@ impl Index {
         }
         for id in 1..n as u32 {
             let i = id as usize;
-            if self.dir_ord[i] != NO_DIR || !self.is_live(id) {
+            if self.dir_ord(i as u32).is_some() || !self.is_live(id) {
                 continue;
             }
-            let po = self.dir_ord[self.parent[i] as usize];
-            let dl = if po == NO_DIR { None } else { loc[po as usize] };
+            let dl = self.dir_ord(self.parent[i]).and_then(|po| loc[po as usize]);
             self.cat[i] = self.file_category(id, dl) as u8;
         }
     }
@@ -410,11 +427,10 @@ impl Index {
         }
         for id in 1..n as u32 {
             let i = id as usize;
-            if self.dir_ord[i] != NO_DIR || !self.is_live(id) || Flags(self.flags[i]).has(Flags::LINK_SECONDARY) {
+            if self.dir_ord(i as u32).is_some() || !self.is_live(id) || Flags(self.flags[i]).has(Flags::LINK_SECONDARY) {
                 continue;
             }
-            let po = self.dir_ord[self.parent[i] as usize];
-            if po != NO_DIR {
+            if let Some(po) = self.dir_ord(self.parent[i]) {
                 let t = DirTotals::of_file(self.size[i], self.alloc_at(i), Category::from_u8(self.cat[i]));
                 self.totals[po as usize].add(&t);
             }
@@ -425,18 +441,18 @@ impl Index {
         while i < order.len() {
             let d = order[i];
             i += 1;
-            let (s, e) = (self.csr_start[d as usize] as usize, self.csr_start[d as usize + 1] as usize);
+            let o = self.dir_ord(d).unwrap() as usize;
+            let (s, e) = (self.csr_start[o] as usize, self.csr_start[o + 1] as usize);
             for k in s..e {
                 let c = self.csr_list[k];
-                if self.dir_ord[c as usize] != NO_DIR {
+                if self.dir_ord(c).is_some() {
                     order.push(c);
                 }
             }
         }
         for &d in order.iter().skip(1).rev() {
-            let t = self.totals[self.dir_ord[d as usize] as usize].clone();
-            let po = self.dir_ord[self.parent[d as usize] as usize];
-            if po != NO_DIR {
+            let t = self.totals[self.dir_ord(d).unwrap() as usize].clone();
+            if let Some(po) = self.dir_ord(self.parent[d as usize]) {
                 self.totals[po as usize].add(&t);
             }
         }
@@ -492,8 +508,7 @@ impl Index {
     fn apply_up(&mut self, from_dir: EntryId, d: &DirTotals, add: bool) {
         let mut cur = from_dir;
         for _ in 0..MAX_DEPTH {
-            let o = self.dir_ord[cur as usize];
-            if o != NO_DIR {
+            if let Some(o) = self.dir_ord(cur) {
                 if add {
                     self.totals[o as usize].add(d);
                 } else {
@@ -533,21 +548,20 @@ impl Index {
         }
         let i = id as usize;
         let parent = self.parent[i];
-        if self.dir_ord[i] == NO_DIR {
+        if self.dir_ord(i as u32).is_none() {
             if !self.flags(id).has(Flags::LINK_SECONDARY) {
                 let t = DirTotals::of_file(self.size[i], self.alloc_at(i), Category::from_u8(self.cat[i]));
                 self.apply_up(parent, &t, false);
             }
             self.flags[i] |= Flags::DELETED;
         } else {
-            let t = self.totals[self.dir_ord[i] as usize].clone();
+            let t = self.totals[self.dir_ord(i as u32).unwrap() as usize].clone();
             self.apply_up(parent, &t, false);
             let mut stack = vec![id];
             while let Some(d) = stack.pop() {
                 stack.extend(self.children(d));
                 self.flags[d as usize] |= Flags::DELETED;
-                let o = self.dir_ord[d as usize];
-                if o != NO_DIR {
+                if let Some(o) = self.dir_ord(d) {
                     self.totals[o as usize] = DirTotals::default();
                 }
             }
@@ -560,14 +574,14 @@ impl Index {
             return;
         }
         let i = id as usize;
-        if self.dir_ord[i] == NO_DIR && !self.flags(id).has(Flags::LINK_SECONDARY) {
+        if self.dir_ord(i as u32).is_none() && !self.flags(id).has(Flags::LINK_SECONDARY) {
             let c = Category::from_u8(self.cat[i]);
             let parent = self.parent[i];
             self.apply_up(parent, &DirTotals::of_file(self.size[i], self.alloc_at(i), c), false);
             let alloc = self.to_units(alloc) as u64 * self.unit as u64;
             self.apply_up(parent, &DirTotals::of_file(size, alloc, c), true);
         }
-        if self.dir_ord[i] == NO_DIR {
+        if self.dir_ord(i as u32).is_none() {
             self.size[i] = size;
             self.alloc[i] = self.to_units(alloc);
         }
@@ -585,11 +599,11 @@ impl Index {
         }
         let i = id as usize;
         let old_parent = self.parent[i];
-        let is_dir = self.dir_ord[i] != NO_DIR;
+        let is_dir = self.dir_ord(i as u32).is_some();
         let counted = !self.flags(id).has(Flags::LINK_SECONDARY);
         // Detach the old contribution.
         let moved_totals = if is_dir {
-            Some(self.totals[self.dir_ord[i] as usize].clone())
+            Some(self.totals[self.dir_ord(i as u32).unwrap() as usize].clone())
         } else if counted {
             Some(DirTotals::of_file(self.size[i], self.alloc_at(i), Category::from_u8(self.cat[i])))
         } else {
@@ -614,7 +628,7 @@ impl Index {
         // Reclassify and re-attach.
         if is_dir {
             self.recompute_subtree(id);
-            let t = self.totals[self.dir_ord[i] as usize].clone();
+            let t = self.totals[self.dir_ord(i as u32).unwrap() as usize].clone();
             self.apply_up(new_parent, &t, true);
         } else {
             let dl = self.dir_loc(new_parent);
@@ -635,7 +649,7 @@ impl Index {
             let d = dirs[k];
             k += 1;
             for c in self.children(d) {
-                if self.dir_ord[c as usize] != NO_DIR {
+                if self.dir_ord(c).is_some() {
                     dirs.push(c);
                 }
             }
@@ -644,10 +658,11 @@ impl Index {
         for &d in &dirs {
             let l = self.dir_loc(d);
             self.cat[d as usize] = l.unwrap_or(Category::Other) as u8;
-            self.totals[self.dir_ord[d as usize] as usize] = DirTotals::default();
+            let o = self.dir_ord(d).unwrap() as usize;
+            self.totals[o] = DirTotals::default();
             for c in self.children(d) {
                 let ci = c as usize;
-                if self.dir_ord[ci] == NO_DIR {
+                if self.dir_ord(ci as u32).is_none() {
                     self.cat[ci] = self.file_category(c, l) as u8;
                 }
             }
@@ -656,15 +671,15 @@ impl Index {
             let mut t = DirTotals::default();
             for c in self.children(d) {
                 let ci = c as usize;
-                if self.dir_ord[ci] == NO_DIR && !Flags(self.flags[ci]).has(Flags::LINK_SECONDARY) {
+                if self.dir_ord(ci as u32).is_none() && !Flags(self.flags[ci]).has(Flags::LINK_SECONDARY) {
                     t.add(&DirTotals::of_file(self.size[ci], self.alloc_at(ci), Category::from_u8(self.cat[ci])));
                 }
             }
-            let o = self.dir_ord[d as usize] as usize;
+            let o = self.dir_ord(d).unwrap() as usize;
             self.totals[o].add(&t);
             if d != top {
                 let sub = self.totals[o].clone();
-                let po = self.dir_ord[self.parent[d as usize] as usize] as usize;
+                let po = self.dir_ord(self.parent[d as usize]).unwrap() as usize;
                 self.totals[po].add(&sub);
             }
         }
@@ -719,7 +734,7 @@ impl Index {
         if old != NO_LINK {
             self.unlink_record(id, old);
         }
-        let live = self.csr_n > 0;
+        let live = self.finalized();
         if self.entry_rec.len() <= i {
             let more = i + 1 - self.entry_rec.len();
             room(&mut self.entry_rec, more, live);
@@ -867,7 +882,7 @@ impl Index {
         Flags(self.flags[id as usize])
     }
     pub fn is_dir(&self, id: EntryId) -> bool {
-        self.dir_ord[id as usize] != NO_DIR
+        self.dir_ord(id).is_some()
     }
     /// Files: by location/extension. Folders: the category of their location (usually `Other`).
     pub fn category(&self, id: EntryId) -> Category {
@@ -900,13 +915,10 @@ impl Index {
 
     /// Live children of a folder.
     pub fn children(&self, dir: EntryId) -> Vec<EntryId> {
-        let d = dir as usize;
-        if d >= self.parent.len() || self.dir_ord[d] == NO_DIR {
-            return vec![];
-        }
+        let Some(o) = self.dir_ord(dir).map(|o| o as usize) else { return vec![] };
         let mut out: Vec<EntryId> = Vec::new();
-        if d < self.csr_n {
-            let (s, e) = (self.csr_start[d] as usize, self.csr_start[d + 1] as usize);
+        if o < self.csr_dirs {
+            let (s, e) = (self.csr_start[o] as usize, self.csr_start[o + 1] as usize);
             out.extend(self.csr_list[s..e].iter().copied().filter(|&c| self.parent[c as usize] == dir && self.is_live(c)));
         }
         if let Some(extra) = self.extra.get(&dir) {
@@ -945,9 +957,9 @@ impl Index {
 
     pub fn subtree(&self, dir: EntryId) -> &DirTotals {
         static EMPTY: DirTotals = DirTotals { alloc: 0, size: 0, files: 0, by_cat: [0; CATEGORY_COUNT] };
-        match self.dir_ord.get(dir as usize) {
-            Some(&o) if o != NO_DIR => &self.totals[o as usize],
-            _ => &EMPTY,
+        match self.dir_ord(dir) {
+            Some(o) => &self.totals[o as usize],
+            None => &EMPTY,
         }
     }
 
@@ -1179,7 +1191,7 @@ impl Index {
             dir_ord,
             totals: vec![DirTotals::default(); folders as usize],
             arena,
-            csr_n: 0,
+            csr_dirs: 0,
             csr_start: vec![],
             csr_list: vec![],
             extra: HashMap::new(),

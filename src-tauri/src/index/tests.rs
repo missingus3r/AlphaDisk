@@ -249,7 +249,7 @@ fn mtime_out_of_range_saturates() {
 }
 
 /// Layout tasks lower this; the final value is 70.0.
-const MAX_B_PER_ENTRY: f64 = 106.0;
+const MAX_B_PER_ENTRY: f64 = 102.5;
 
 #[test]
 fn heap_bytes_per_entry_realistic() {
@@ -289,4 +289,37 @@ fn a_live_change_does_not_double_the_index() {
     }
     assert_eq!(idx.children(dir).len(), 6 + 5_001);
     assert!(idx.heap_bytes() < before + before / 5, "{before} -> {} bytes", idx.heap_bytes());
+}
+
+fn brute_children(idx: &Index, d: EntryId) -> Vec<EntryId> {
+    (1..idx.len() as EntryId).filter(|&c| idx.is_live(c) && idx.parent(c) == d).collect()
+}
+
+fn assert_children_match(idx: &Index, dirs: &[EntryId], what: &str) {
+    for &d in dirs {
+        let mut got = idx.children(d);
+        got.sort_unstable();
+        assert_eq!(got, brute_children(idx, d), "{what}: children of {d}");
+    }
+}
+
+#[test]
+fn csr_has_one_start_per_folder() {
+    let mut idx = realistic_index(6_000);
+    let dirs: Vec<EntryId> = (0..idx.len() as EntryId).filter(|&id| idx.is_dir(id)).collect();
+    assert_eq!(idx.csr_start.len(), dirs.len() + 1);
+    assert_children_match(&idx, &dirs, "built");
+
+    let old_dir = dirs[dirs.len() / 2];
+    let old_file = (1..idx.len() as EntryId).find(|&id| !idx.is_dir(id) && idx.parent(id) != old_dir).unwrap();
+    let from_dir = idx.parent(old_file);
+    let nueva = idx.insert(NewEntry { parent: ROOT, name: "Nueva", size: 0, alloc: 0, mtime: 0, flags: Flags(Flags::DIR) });
+    idx.insert(NewEntry { parent: nueva, name: "a.txt", size: 1, alloc: 4096, mtime: 0, flags: Flags(0) });
+    idx.insert(NewEntry { parent: old_dir, name: "b.txt", size: 1, alloc: 4096, mtime: 0, flags: Flags(0) });
+    idx.rename(old_file, nueva, "c.txt");
+    let mut all = dirs.clone();
+    all.push(nueva);
+    assert_children_match(&idx, &[nueva, old_dir, from_dir, ROOT], "after live changes");
+    assert_children_match(&idx, &all, "all folders after live changes");
+    assert_eq!(idx.children(nueva).len(), 2);
 }
