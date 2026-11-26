@@ -15,7 +15,58 @@ pub type EntryId = u32;
 /// Volume root. Its name is the root name (`"C:"`, or the root path in tests/walks).
 pub const ROOT: EntryId = 0;
 
-const NO_DIR: u32 = u32::MAX;
+
+/// The folder bit of every entry with a rank: a folder's ordinal is the number of folders before it.
+/// One counter per 64-bit word, so a rank is one `popcount`. Valid because an entry's DIR bit never changes.
+#[derive(Default)]
+struct DirRank {
+    words: Vec<u64>,
+    /// Folders in `words[..k]`.
+    before: Vec<u32>,
+    len: u32,
+    ones: u32,
+}
+
+impl DirRank {
+    /// `live`: grow with `room`.
+    fn push(&mut self, is_dir: bool, live: bool) {
+        if self.len % 64 == 0 {
+            room(&mut self.words, 1, live);
+            room(&mut self.before, 1, live);
+            self.before.push(self.ones);
+            self.words.push(0);
+        }
+        if is_dir {
+            *self.words.last_mut().unwrap() |= 1 << (self.len % 64);
+            self.ones += 1;
+        }
+        self.len += 1;
+    }
+
+    fn rank(&self, id: u32) -> u32 {
+        let w = (id / 64) as usize;
+        self.before[w] + (self.words[w] & ((1u64 << (id % 64)) - 1)).count_ones()
+    }
+
+    fn from_flags(flags: &[u8]) -> DirRank {
+        let mut r = DirRank::default();
+        r.words.reserve_exact(flags.len().div_ceil(64));
+        r.before.reserve_exact(flags.len().div_ceil(64));
+        for &f in flags {
+            r.push(f & Flags::DIR != 0, false);
+        }
+        r
+    }
+
+    fn shrink(&mut self) {
+        self.words.shrink_to_fit();
+        self.before.shrink_to_fit();
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.words.capacity() * 8 + self.before.capacity() * 4
+    }
+}
 /// No entry / no record in the MFT record map.
 const NO_LINK: u32 = u32::MAX;
 const MAX_DEPTH: usize = 4096;
@@ -137,8 +188,8 @@ pub struct Index {
     name_len: Vec<u16>,
     /// Length of the lowercase copy, only for `NAME_COPY_LEN` entries (non-ASCII names whose length changes).
     low_len: HashMap<EntryId, u16>,
-    /// Ordinal into `totals` for folders, `NO_DIR` for files.
-    dir_ord: Vec<u32>,
+    /// The folder bit of every entry, ranked: a folder's ordinal is the number of folders before it.
+    dirs: DirRank,
     totals: Vec<Totals>,
     arena: String,
     /// Folders that existed at the last `finalize`; `csr_start` has `csr_dirs + 1` slots, one per folder ordinal.
@@ -328,7 +379,7 @@ impl Index {
             name_off: vec![],
             name_len: vec![],
             low_len: HashMap::new(),
-            dir_ord: vec![],
+            dirs: DirRank::default(),
             totals: vec![],
             arena: String::new(),
             csr_dirs: 0,
@@ -351,10 +402,7 @@ impl Index {
 
     /// Folder ordinal (index into `totals` and `csr_start`): the only place that reads it.
     fn dir_ord(&self, id: EntryId) -> Option<u32> {
-        match self.dir_ord.get(id as usize) {
-            Some(&o) if o != NO_DIR => Some(o),
-            _ => None,
-        }
+        (self.flags.get(id as usize)? & Flags::DIR != 0).then(|| self.dirs.rank(id))
     }
 
     /// True once `finalize` (or a load) built the CSR; later changes are live and grow the columns gradually.
@@ -435,7 +483,6 @@ impl Index {
         room(&mut self.cat, 1, live);
         room(&mut self.name_off, 1, live);
         room(&mut self.name_len, 1, live);
-        room(&mut self.dir_ord, 1, live);
         if flags.has(Flags::DIR) {
             room(&mut self.totals, 1, live);
         }
@@ -451,11 +498,9 @@ impl Index {
         if at.state == NAME_COPY_LEN {
             self.low_len.insert(id, at.low_len);
         }
+        self.dirs.push(flags.has(Flags::DIR), live);
         if flags.has(Flags::DIR) {
-            self.dir_ord.push(self.totals.len() as u32);
             self.totals.push(Totals::default());
-        } else {
-            self.dir_ord.push(NO_DIR);
         }
         id
     }
@@ -578,7 +623,7 @@ impl Index {
         self.name_off.shrink_to_fit();
         self.name_len.shrink_to_fit();
         self.low_len.shrink_to_fit();
-        self.dir_ord.shrink_to_fit();
+        self.dirs.shrink();
         self.totals.shrink_to_fit();
         self.arena.shrink_to_fit();
         self.rec_first.shrink_to_fit();
@@ -1064,7 +1109,7 @@ impl Index {
         Flags(self.flags[id as usize])
     }
     pub fn is_dir(&self, id: EntryId) -> bool {
-        self.dir_ord(id).is_some()
+        self.flags.get(id as usize).is_some_and(|f| f & Flags::DIR != 0)
     }
     /// Files: by location/extension. Folders: the category of their location (usually `Other`).
     pub fn category(&self, id: EntryId) -> Category {
@@ -1178,7 +1223,7 @@ impl Index {
             + self.name_off.capacity() * 4
             + self.name_len.capacity() * 2
             + self.low_len.capacity() * (size_of::<(EntryId, u16)>() + 1)
-            + self.dir_ord.capacity() * 4
+            + self.dirs.heap_bytes()
             + self.totals.capacity() * size_of::<Totals>()
             + self.arena.capacity()
             + self.csr_start.capacity() * 4
@@ -1335,16 +1380,8 @@ impl Index {
         drop(chunk);
 
         let entry_rec = if has_records { get_col(r, n, u32::from_le_bytes)? } else { Vec::new() };
-        let mut dir_ord = Vec::with_capacity(n);
-        let mut folders = 0u32;
-        for &f in &flags {
-            if f & Flags::DIR != 0 {
-                dir_ord.push(folders);
-                folders += 1;
-            } else {
-                dir_ord.push(NO_DIR);
-            }
-        }
+        let dirs = DirRank::from_flags(&flags);
+        let folders = dirs.ones;
         let mut idx = Index {
             unit,
             root_name,
@@ -1357,7 +1394,7 @@ impl Index {
             name_off,
             name_len,
             low_len,
-            dir_ord,
+            dirs,
             totals: vec![Totals::default(); folders as usize],
             arena,
             csr_dirs: 0,

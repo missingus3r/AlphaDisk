@@ -356,7 +356,7 @@ fn mtime_out_of_range_saturates() {
 }
 
 /// Layout tasks lower this; the final value is 70.0.
-const MAX_B_PER_ENTRY: f64 = 76.2;
+const MAX_B_PER_ENTRY: f64 = 72.4;
 
 #[test]
 fn heap_bytes_per_entry_realistic() {
@@ -468,4 +468,49 @@ fn totals_saturate_instead_of_wrapping() {
     let t = idx.subtree(ROOT);
     assert_eq!(t.by_cat[Category::Video as usize], u32::MAX as u64);
     assert_eq!(t.alloc, 6 << 30);
+}
+
+#[test]
+fn dir_rank_counts_folders_before() {
+    let mut bits: Vec<bool> = (0..1000u64).map(|i| (i * 2_654_435_761) % 7 < 2).collect();
+    for b in bits.iter_mut().skip(300).take(130) {
+        *b = true;
+    }
+    let mut r = DirRank::default();
+    for &b in &bits {
+        r.push(b, false);
+    }
+    let flags: Vec<u8> = bits.iter().map(|&b| if b { Flags::DIR } else { 0 }).collect();
+    let f = DirRank::from_flags(&flags);
+    let mut before = 0u32;
+    for (i, &b) in bits.iter().enumerate() {
+        if b {
+            assert_eq!(r.rank(i as u32), before, "rank {i}");
+            assert_eq!(f.rank(i as u32), before, "from_flags rank {i}");
+            before += 1;
+        }
+    }
+    assert!(r.heap_bytes() <= 1000 / 8 + 1000 / 16 + 64, "{} B", r.heap_bytes());
+    assert!(f.heap_bytes() <= 1000 / 8 + 1000 / 16 + 64, "{} B", f.heap_bytes());
+}
+
+#[test]
+fn folder_ordinals_follow_ids_after_live_inserts() {
+    let mut idx = Index::new("C:");
+    idx.add(NewEntry { parent: ROOT, name: "old", size: 0, alloc: 0, mtime: 0, flags: Flags(Flags::DIR) });
+    idx.finalize();
+    let mut dirs = vec![];
+    for name in ["a", "b", "c"] {
+        let d = idx.insert(NewEntry { parent: ROOT, name, size: 0, alloc: 0, mtime: 0, flags: Flags(Flags::DIR) });
+        idx.insert(NewEntry { parent: d, name: "f.bin", size: 4096, alloc: 4096, mtime: 1, flags: Flags(0) });
+        dirs.push(d);
+    }
+    for &d in &dirs {
+        assert_eq!(idx.subtree(d).size, 4096);
+    }
+    assert_eq!(idx.subtree(ROOT).size, 3 * 4096);
+    idx.remove(dirs[1]);
+    assert_eq!(idx.subtree(ROOT).size, 2 * 4096);
+    assert_eq!(idx.subtree(dirs[0]).size, 4096);
+    assert_eq!(idx.subtree(dirs[2]).size, 4096);
 }
