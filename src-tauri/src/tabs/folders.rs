@@ -60,7 +60,7 @@ pub fn folder(idx: &Index, id: Option<EntryId>, filter: &Query) -> FolderView {
     keep_matching(idx, &mut children, filter);
     children.sort_by(|&a, &b| weight(idx, b).cmp(&weight(idx, a)).then(a.cmp(&b)));
 
-    FolderView { id, crumbs, totals: idx.subtree(id).clone(), children }
+    FolderView { id, crumbs, totals: idx.subtree(id), children }
 }
 
 #[cfg(test)]

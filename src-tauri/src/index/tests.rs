@@ -249,7 +249,7 @@ fn mtime_out_of_range_saturates() {
 }
 
 /// Layout tasks lower this; the final value is 70.0.
-const MAX_B_PER_ENTRY: f64 = 102.5;
+const MAX_B_PER_ENTRY: f64 = 95.1;
 
 #[test]
 fn heap_bytes_per_entry_realistic() {
@@ -322,4 +322,43 @@ fn csr_has_one_start_per_folder() {
     assert_children_match(&idx, &[nueva, old_dir, from_dir, ROOT], "after live changes");
     assert_children_match(&idx, &all, "all folders after live changes");
     assert_eq!(idx.children(nueva).len(), 2);
+}
+
+#[test]
+fn folder_totals_take_60_bytes() {
+    assert_eq!(std::mem::size_of::<Totals>(), 60);
+}
+
+#[test]
+fn totals_in_units_read_back_in_bytes() {
+    let mut idx = Index::with_unit("C:", 4096);
+    let mk = |idx: &mut Index, parent: EntryId, n: &str, flags: Flags, alloc: u64| {
+        idx.add(NewEntry { parent, name: n, size: alloc, alloc, mtime: 0, flags })
+    };
+    let a = mk(&mut idx, ROOT, "a", Flags(Flags::DIR), 0);
+    let x = mk(&mut idx, a, "x.mp4", Flags(0), 100);
+    let y = mk(&mut idx, a, "y.png", Flags(0), 5000);
+    idx.finalize();
+    let t = idx.subtree(a);
+    assert_eq!(t.by_cat[Category::Video as usize], 4096);
+    assert_eq!(t.by_cat[Category::Images as usize], 8192);
+    assert_eq!((t.files, t.alloc), (2, 12288));
+    idx.update_size(x, 9000, 9000, 0);
+    idx.remove(y);
+    let t = idx.subtree(a);
+    assert_eq!(t.by_cat[Category::Video as usize], 12288);
+    assert_eq!(t.by_cat[Category::Images as usize], 0);
+    assert_eq!(t.files, 1);
+}
+
+#[test]
+fn totals_saturate_instead_of_wrapping() {
+    let mut idx = Index::new("C:");
+    for n in ["a.mp4", "b.mp4", "c.mp4"] {
+        idx.add(NewEntry { parent: ROOT, name: n, size: 2 << 30, alloc: 2 << 30, mtime: 0, flags: Flags(0) });
+    }
+    idx.finalize();
+    let t = idx.subtree(ROOT);
+    assert_eq!(t.by_cat[Category::Video as usize], u32::MAX as u64);
+    assert_eq!(t.alloc, 6 << 30);
 }

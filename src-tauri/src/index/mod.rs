@@ -43,7 +43,7 @@ pub struct NewEntry<'a> {
     pub flags: Flags,
 }
 
-/// Totals of a folder's subtree (files only; secondary hard links are not counted).
+/// Totals of a folder's subtree (files only; secondary hard links are not counted), in bytes.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct DirTotals {
     pub alloc: u64,
@@ -53,8 +53,18 @@ pub struct DirTotals {
     pub by_cat: [u64; CATEGORY_COUNT],
 }
 
-impl DirTotals {
-    fn add(&mut self, o: &DirTotals) {
+/// What a folder stores: 60 bytes. `files` and `by_cat` (allocation units) saturate at `u32::MAX`.
+#[derive(Clone, Copy, Default)]
+#[repr(C, packed(4))]
+struct Totals {
+    alloc: u64,
+    size: u64,
+    files: u32,
+    by_cat: [u32; CATEGORY_COUNT],
+}
+
+impl Totals {
+    fn add(&mut self, o: &Totals) {
         self.alloc = self.alloc.saturating_add(o.alloc);
         self.size = self.size.saturating_add(o.size);
         self.files = self.files.saturating_add(o.files);
@@ -62,7 +72,7 @@ impl DirTotals {
             self.by_cat[i] = self.by_cat[i].saturating_add(o.by_cat[i]);
         }
     }
-    fn sub(&mut self, o: &DirTotals) {
+    fn sub(&mut self, o: &Totals) {
         self.alloc = self.alloc.saturating_sub(o.alloc);
         self.size = self.size.saturating_sub(o.size);
         self.files = self.files.saturating_sub(o.files);
@@ -70,10 +80,19 @@ impl DirTotals {
             self.by_cat[i] = self.by_cat[i].saturating_sub(o.by_cat[i]);
         }
     }
-    fn of_file(size: u64, alloc: u64, cat: Category) -> DirTotals {
-        let mut t = DirTotals { alloc, size, files: 1, by_cat: [0; CATEGORY_COUNT] };
-        t.by_cat[cat as usize] = alloc;
+    /// One file of `units` allocation units (`unit` bytes each).
+    fn of_file(size: u64, units: u32, unit: u32, cat: Category) -> Totals {
+        let mut t = Totals { alloc: units as u64 * unit as u64, size, files: 1, by_cat: [0; CATEGORY_COUNT] };
+        t.by_cat[cat as usize] = units;
         t
+    }
+    /// The public view: category bytes are units times `unit`.
+    fn view(&self, unit: u32) -> DirTotals {
+        let mut by_cat = [0u64; CATEGORY_COUNT];
+        for i in 0..CATEGORY_COUNT {
+            by_cat[i] = self.by_cat[i] as u64 * unit as u64;
+        }
+        DirTotals { alloc: self.alloc, size: self.size, files: self.files as u64, by_cat }
     }
 }
 
@@ -103,7 +122,7 @@ pub struct Index {
     low_len: Vec<u16>,
     /// Ordinal into `totals` for folders, `NO_DIR` for files.
     dir_ord: Vec<u32>,
-    totals: Vec<DirTotals>,
+    totals: Vec<Totals>,
     arena: String,
     /// Folders that existed at the last `finalize`; `csr_start` has `csr_dirs + 1` slots, one per folder ordinal.
     /// Folders created later (ordinal >= `csr_dirs`) have their children only in `extra`.
@@ -346,7 +365,7 @@ impl Index {
         self.low_len.push(at.low_len);
         if flags.has(Flags::DIR) {
             self.dir_ord.push(self.totals.len() as u32);
-            self.totals.push(DirTotals::default());
+            self.totals.push(Totals::default());
         } else {
             self.dir_ord.push(NO_DIR);
         }
@@ -423,7 +442,7 @@ impl Index {
     fn sum_totals(&mut self) {
         let n = self.parent.len();
         for t in self.totals.iter_mut() {
-            *t = DirTotals::default();
+            *t = Totals::default();
         }
         for id in 1..n as u32 {
             let i = id as usize;
@@ -431,7 +450,7 @@ impl Index {
                 continue;
             }
             if let Some(po) = self.dir_ord(self.parent[i]) {
-                let t = DirTotals::of_file(self.size[i], self.alloc_at(i), Category::from_u8(self.cat[i]));
+                let t = Totals::of_file(self.size[i], self.alloc[i], self.unit, Category::from_u8(self.cat[i]));
                 self.totals[po as usize].add(&t);
             }
         }
@@ -505,7 +524,7 @@ impl Index {
 
     // ---- live mutations ----
 
-    fn apply_up(&mut self, from_dir: EntryId, d: &DirTotals, add: bool) {
+    fn apply_up(&mut self, from_dir: EntryId, d: &Totals, add: bool) {
         let mut cur = from_dir;
         for _ in 0..MAX_DEPTH {
             if let Some(o) = self.dir_ord(cur) {
@@ -526,7 +545,6 @@ impl Index {
     pub fn insert(&mut self, e: NewEntry) -> EntryId {
         let id = self.push(e.parent, e.name, e.size, e.alloc, e.mtime, e.flags);
         self.extra.entry(e.parent).or_default().push(id);
-        let alloc = self.alloc_at(id as usize);
         let c = if e.flags.has(Flags::DIR) {
             self.dir_loc(id).unwrap_or(Category::Other)
         } else {
@@ -535,7 +553,7 @@ impl Index {
         };
         self.cat[id as usize] = c as u8;
         if !e.flags.has(Flags::DIR) && !e.flags.has(Flags::LINK_SECONDARY) {
-            self.apply_up(e.parent, &DirTotals::of_file(e.size, alloc, c), true);
+            self.apply_up(e.parent, &Totals::of_file(e.size, self.alloc[id as usize], self.unit, c), true);
         }
         self.change += 1;
         id
@@ -550,7 +568,7 @@ impl Index {
         let parent = self.parent[i];
         if self.dir_ord(i as u32).is_none() {
             if !self.flags(id).has(Flags::LINK_SECONDARY) {
-                let t = DirTotals::of_file(self.size[i], self.alloc_at(i), Category::from_u8(self.cat[i]));
+                let t = Totals::of_file(self.size[i], self.alloc[i], self.unit, Category::from_u8(self.cat[i]));
                 self.apply_up(parent, &t, false);
             }
             self.flags[i] |= Flags::DELETED;
@@ -562,7 +580,7 @@ impl Index {
                 stack.extend(self.children(d));
                 self.flags[d as usize] |= Flags::DELETED;
                 if let Some(o) = self.dir_ord(d) {
-                    self.totals[o as usize] = DirTotals::default();
+                    self.totals[o as usize] = Totals::default();
                 }
             }
         }
@@ -577,9 +595,8 @@ impl Index {
         if self.dir_ord(i as u32).is_none() && !self.flags(id).has(Flags::LINK_SECONDARY) {
             let c = Category::from_u8(self.cat[i]);
             let parent = self.parent[i];
-            self.apply_up(parent, &DirTotals::of_file(self.size[i], self.alloc_at(i), c), false);
-            let alloc = self.to_units(alloc) as u64 * self.unit as u64;
-            self.apply_up(parent, &DirTotals::of_file(size, alloc, c), true);
+            self.apply_up(parent, &Totals::of_file(self.size[i], self.alloc[i], self.unit, c), false);
+            self.apply_up(parent, &Totals::of_file(size, self.to_units(alloc), self.unit, c), true);
         }
         if self.dir_ord(i as u32).is_none() {
             self.size[i] = size;
@@ -605,7 +622,7 @@ impl Index {
         let moved_totals = if is_dir {
             Some(self.totals[self.dir_ord(i as u32).unwrap() as usize].clone())
         } else if counted {
-            Some(DirTotals::of_file(self.size[i], self.alloc_at(i), Category::from_u8(self.cat[i])))
+            Some(Totals::of_file(self.size[i], self.alloc[i], self.unit, Category::from_u8(self.cat[i])))
         } else {
             None
         };
@@ -635,7 +652,7 @@ impl Index {
             let c = self.file_category(id, dl);
             self.cat[i] = c as u8;
             if counted {
-                self.apply_up(new_parent, &DirTotals::of_file(self.size[i], self.alloc_at(i), c), true);
+                self.apply_up(new_parent, &Totals::of_file(self.size[i], self.alloc[i], self.unit, c), true);
             }
         }
         self.change += 1;
@@ -659,7 +676,7 @@ impl Index {
             let l = self.dir_loc(d);
             self.cat[d as usize] = l.unwrap_or(Category::Other) as u8;
             let o = self.dir_ord(d).unwrap() as usize;
-            self.totals[o] = DirTotals::default();
+            self.totals[o] = Totals::default();
             for c in self.children(d) {
                 let ci = c as usize;
                 if self.dir_ord(ci as u32).is_none() {
@@ -668,11 +685,11 @@ impl Index {
             }
         }
         for &d in dirs.iter().rev() {
-            let mut t = DirTotals::default();
+            let mut t = Totals::default();
             for c in self.children(d) {
                 let ci = c as usize;
                 if self.dir_ord(ci as u32).is_none() && !Flags(self.flags[ci]).has(Flags::LINK_SECONDARY) {
-                    t.add(&DirTotals::of_file(self.size[ci], self.alloc_at(ci), Category::from_u8(self.cat[ci])));
+                    t.add(&Totals::of_file(self.size[ci], self.alloc[ci], self.unit, Category::from_u8(self.cat[ci])));
                 }
             }
             let o = self.dir_ord(d).unwrap() as usize;
@@ -699,7 +716,7 @@ impl Index {
             return;
         }
         let i = id as usize;
-        let t = DirTotals::of_file(self.size[i], self.alloc_at(i), Category::from_u8(self.cat[i]));
+        let t = Totals::of_file(self.size[i], self.alloc[i], self.unit, Category::from_u8(self.cat[i]));
         self.apply_up(self.parent[i], &t, !secondary);
         if secondary {
             self.flags[i] |= Flags::LINK_SECONDARY;
@@ -955,11 +972,10 @@ impl Index {
         Some(cur)
     }
 
-    pub fn subtree(&self, dir: EntryId) -> &DirTotals {
-        static EMPTY: DirTotals = DirTotals { alloc: 0, size: 0, files: 0, by_cat: [0; CATEGORY_COUNT] };
+    pub fn subtree(&self, dir: EntryId) -> DirTotals {
         match self.dir_ord(dir) {
-            Some(o) => &self.totals[o as usize],
-            None => &EMPTY,
+            Some(o) => self.totals[o as usize].view(self.unit),
+            None => DirTotals::default(),
         }
     }
 
@@ -992,7 +1008,7 @@ impl Index {
             + self.low_off.capacity() * 4
             + self.low_len.capacity() * 2
             + self.dir_ord.capacity() * 4
-            + self.totals.capacity() * size_of::<DirTotals>()
+            + self.totals.capacity() * size_of::<Totals>()
             + self.arena.capacity()
             + self.csr_start.capacity() * 4
             + self.csr_list.capacity() * 4
@@ -1189,7 +1205,7 @@ impl Index {
             low_off,
             low_len,
             dir_ord,
-            totals: vec![DirTotals::default(); folders as usize],
+            totals: vec![Totals::default(); folders as usize],
             arena,
             csr_dirs: 0,
             csr_start: vec![],
