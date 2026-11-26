@@ -9,7 +9,8 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const out = join(root, "docs", "screenshots");
+// Optional first argument: another folder (to look at a change without touching the README images).
+const out = process.argv[2] ? resolve(process.argv[2]) : join(root, "docs", "screenshots");
 const PORT = 1431;
 const BROWSERS = [
   "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",

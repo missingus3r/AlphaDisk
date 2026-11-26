@@ -395,6 +395,8 @@ kbd {
   font-size: 12px;
 }
 .shortcut kbd { margin-right: 7px; }
+/* The installed version, in the bottom-right corner (package.json, bumped by scripts/release.mjs). */
+.app-version { margin-left: auto; color: var(--fg-faint); font-variant-numeric: tabular-nums; }
 
 /* ── Help overlay and confirmation: they float, so they get the one soft shadow ── */
 
