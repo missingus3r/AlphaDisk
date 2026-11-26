@@ -274,3 +274,31 @@ Más detalle:
 
 No verificado a mano: cancelar el aviso de admin al abrir (debería seguir en modo lento con «Abrir como admin»); el
 modo lento sí se vio, abierto sin admin.
+
+## Línea de base de la 0.2 (0.1.3, 26/11/2026)
+
+Medida con el código del índice de la 0.1.3, antes de tocar el diseño. Búsqueda con `SortKey::Match`, 20 corridas por
+consulta (más una de calentamiento en C:), build release.
+
+| Medida | Sintético | C: real |
+|---|---|---|
+| Entradas | 300.000 (memoria), 1,5 M (búsqueda) | 4.750.723 |
+| Bytes por entrada | 113,7 B (índice 32,5 MB) | 109,2 B (índice 494,9 MB) |
+| `e` (p95) | 42,4 ms (977.521 resultados) | 321,3 ms (3.172.518) |
+| `foto` (p95) | 5,0 ms (12.506) | 11,5 ms (31) |
+| `ext:mp4 tamaño:>100mb` (p95) | 6,6 ms (93.776) | 3,3 ms (209) |
+| `Reporte` (p95) | 6,7 ms (93.750) | no se midió en C: |
+| `Microsoft` (p95) | no se midió en el sintético | 25,8 ms (177.354) |
+| `a\img_` (p95) | 113,7 ms (51.461) | no se midió en C: |
+| `system32\drivers` (p95) | no se midió en el sintético | 227,3 ms (5.098) |
+
+En C: real, la consulta «e» (3,17 M de resultados) y los términos con `\` ya están muy por encima de los 50 ms en la
+0.1. Los 26 ms que se publicaron para la 0.1 salían del índice sintético de 1,5 M, que es más chico y más fácil que
+C:. El sintético nuevo ya muestra lo mismo en `a\img_` (114 ms).
+
+Cómo se corrió cada medida (el exe vivo es `live_c-<hash>.exe`):
+
+- Bytes por entrada sintético: `cargo test --lib heap_bytes_per_entry_realistic -- --nocapture` (`realistic_index(300_000)`).
+- Búsqueda sintética: `cargo test --release --lib search_1_5m_p95 -- --ignored --nocapture` (`realistic_index(1_500_000)`).
+- C: real: compilar sin admin con `cargo test --release --test live_c --no-run` y correr el exe elevado:
+  `node scripts/run-elevated.mjs "<live_c-<hash>.exe>" --ignored --nocapture --test-threads=1 live_c_index_bytes_and_search_p95`.
