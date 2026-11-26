@@ -70,7 +70,7 @@ pub fn scan_mft<R: Read + Seek>(
 
 /// Builds the index from already parsed records, in any order (pure; what `scan_mft` does per chunk).
 pub fn mft_index_from_records(records: impl IntoIterator<Item = RawRecord>, root_name: &str) -> Index {
-    let mut b = Builder::new(root_name, 0);
+    let mut b = Builder::new(root_name, 0, 1);
     for r in records {
         b.push(r);
     }
@@ -118,7 +118,7 @@ fn scan_chunked<R: Read + Seek>(
         bad_in_use: 0,
         lost_runs: 0,
     };
-    let mut b = Builder::new(root_name, records);
+    let mut b = Builder::new(root_name, records, geo.cluster_size);
 
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 4);
     let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(|e| MftError::Io(io::Error::other(e)))?;
@@ -419,8 +419,8 @@ pub(crate) fn entry_flags(r: &RawRecord) -> u8 {
 }
 
 impl Builder {
-    fn new(root_name: &str, records: u64) -> Self {
-        let mut idx = Index::new(root_name);
+    fn new(root_name: &str, records: u64, unit: u64) -> Self {
+        let mut idx = Index::with_unit(root_name, unit);
         idx.set_record(ROOT, ROOT_RECORD);
         // About one entry per record; capped so a garbage MFT size cannot reserve much.
         let mut parent_rec = Vec::with_capacity(records.min(1 << 23) as usize);
@@ -919,6 +919,7 @@ mod tests {
         )
         .unwrap();
         let seen = seen.into_inner();
+        assert_eq!(idx.unit(), 4096);
         assert!(seen.len() >= 10, "one report per chunk: {}", seen.len());
         // The first chunk already holds $MFT.
         assert_eq!((seen[0].files, seen[0].bytes), (1, 40960));

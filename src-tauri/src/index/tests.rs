@@ -209,8 +209,47 @@ fn record_map_tracks_entries_and_links() {
     assert!(w.entries_for_record(0).is_empty());
 }
 
+#[test]
+fn alloc_is_kept_in_units_of_the_volume() {
+    let mut idx = Index::with_unit("C:", 4096);
+    let mk = |idx: &mut Index, n: &str, size: u64, alloc: u64| idx.add(NewEntry { parent: ROOT, name: n, size, alloc, mtime: 0, flags: Flags(0) });
+    let a = mk(&mut idx, "a", 1, 100);
+    let b = mk(&mut idx, "b", 1, 8192);
+    let huge = mk(&mut idx, "c", 1, (u32::MAX as u64 + 5) * 4096);
+    idx.finalize();
+    assert_eq!((idx.alloc(a), idx.alloc(b)), (4096, 8192));
+    assert_eq!(idx.alloc(huge), u32::MAX as u64 * 4096);
+    assert_eq!(idx.subtree(ROOT).alloc, 4096 + 8192 + u32::MAX as u64 * 4096);
+    idx.update_size(a, 5, 1, 7);
+    assert_eq!(idx.alloc(a), 4096);
+    assert_eq!(idx.subtree(ROOT).alloc, 4096 + 8192 + u32::MAX as u64 * 4096);
+    idx.update_size(a, 5, 9000, 7);
+    assert_eq!(idx.alloc(a), 12_288);
+    assert_eq!(idx.subtree(ROOT).alloc, 12_288 + 8192 + u32::MAX as u64 * 4096);
+    let live = idx.insert(NewEntry { parent: ROOT, name: "d", size: 1, alloc: 10, mtime: 0, flags: Flags(0) });
+    assert_eq!(idx.alloc(live), 4096);
+    assert_eq!(idx.subtree(ROOT).alloc, 12_288 + 8192 + 4096 + u32::MAX as u64 * 4096);
+    assert_eq!(idx.unit(), 4096);
+    assert_eq!(Index::new("C:").unit(), 1);
+}
+
+#[test]
+fn mtime_out_of_range_saturates() {
+    let mut idx = Index::new("C:");
+    let cases = [(-1, 0), (-11_644_473_600, 0), (4_294_967_296, 4_294_967_295), (1_790_000_000, 1_790_000_000)];
+    for (i, (t, want)) in cases.into_iter().enumerate() {
+        let name = format!("f{i}");
+        let id = idx.add(NewEntry { parent: ROOT, name: &name, size: 1, alloc: 1, mtime: t, flags: Flags(0) });
+        assert_eq!(idx.mtime(id), want, "add {t}");
+        idx.update_size(id, 1, 1, 5);
+        assert_eq!(idx.mtime(id), 5);
+        idx.update_size(id, 1, 1, t);
+        assert_eq!(idx.mtime(id), want, "update_size {t}");
+    }
+}
+
 /// Layout tasks lower this; the final value is 70.0.
-const MAX_B_PER_ENTRY: f64 = 130.0;
+const MAX_B_PER_ENTRY: f64 = 106.0;
 
 #[test]
 fn heap_bytes_per_entry_realistic() {

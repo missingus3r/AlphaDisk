@@ -54,7 +54,7 @@ pub fn realistic_index(n: usize) -> Index {
         state
     };
     let record = |id: EntryId| 16 + id as u64 + id as u64 / 28;
-    let mut idx = Index::new("C:");
+    let mut idx = Index::with_unit("C:", 4096);
     idx.set_record(ROOT, 5);
     let folders = n / 6;
     let mut dirs: Vec<EntryId> = Vec::with_capacity(folders);

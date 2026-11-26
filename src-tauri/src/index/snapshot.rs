@@ -15,7 +15,7 @@ use std::path::Path;
 use twox_hash::XxHash3_64;
 
 pub const MAGIC: [u8; 4] = *b"ADSK";
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// Bytes of the fixed header.
 pub const HEADER_LEN: usize = 40;
 /// Bytes of the checksum at the end.
@@ -231,7 +231,7 @@ mod tests {
     /// lowercase differs (ASCII, accents, one whose lowercase is longer), then live changes: a folder
     /// removed with its files, a file removed, a rename and move, a grown file, a new hidden file.
     fn sample() -> Index {
-        let mut idx = Index::new("C:");
+        let mut idx = Index::with_unit("C:", 4096);
         idx.set_record(ROOT, 5);
         let users = add(&mut idx, ROOT, "Users", 0, true, 100);
         let br = add(&mut idx, users, "usuario", 0, true, 101);
@@ -246,6 +246,7 @@ mod tests {
         let link = idx.add(NewEntry { parent: desk, name: "notepad.exe", size: 70_000, alloc: 73_728, mtime: T, flags: Flags(Flags::LINK_SECONDARY) });
         idx.set_record(link, 109);
         let video = add(&mut idx, desk, "clip.mp4", 1 << 20, false, 111);
+        idx.add(NewEntry { parent: desk, name: "old.txt", size: 10, alloc: 4096, mtime: -5, flags: Flags(0) });
         idx.finalize();
         let new = idx.insert(NewEntry { parent: desk, name: "Nuevo.PDF", size: 3000, alloc: 4096, mtime: T + 9, flags: Flags(Flags::HIDDEN) });
         idx.set_record(new, 110);
@@ -298,6 +299,8 @@ mod tests {
         assert!(path.exists() && !tmp_path(&path).exists(), "written through a temporary file, renamed");
         let (h, back) = load(&path).unwrap();
         assert_eq!(h, header());
+        assert_eq!(back.unit(), 4096);
+        assert_eq!(back.mtime(back.find_path("C:\\Users\\usuario\\Desktop\\old.txt").unwrap()), 0, "a date before 1970 is stored as 0");
 
         // Tombstones compacted: the live entries, in the same order, with nothing else.
         let live = live_ids(&idx);
@@ -320,7 +323,7 @@ mod tests {
                 assert_eq!(child_names(&back, new), child_names(&idx, old), "{}", idx.path(old));
             }
         }
-        assert_eq!(back.subtree(ROOT).files, 4, "photo, estambul, notepad once, nuevo");
+        assert_eq!(back.subtree(ROOT).files, 5, "photo, estambul, notepad once, nuevo, old");
         assert!(back.find_path("C:\\Temp").is_none() && back.find_path("C:\\Users\\usuario\\Desktop\\clip.mp4").is_none());
         assert_eq!(back.name_lower(back.find_path("C:\\Users\\estambul.txt").unwrap()), "estambul.txt");
 
@@ -394,8 +397,10 @@ mod tests {
         let mut magic = body.to_vec();
         magic[..4].copy_from_slice(b"ADSX");
         let mut version = body.to_vec();
-        version[4..8].copy_from_slice(&2u32.to_le_bytes());
-        for (name, b) in [("magic", magic), ("version", version)] {
+        version[4..8].copy_from_slice(&(VERSION + 1).to_le_bytes());
+        let mut old = body.to_vec();
+        old[4..8].copy_from_slice(&(VERSION - 1).to_le_bytes());
+        for (name, b) in [("magic", magic), ("version", version), ("old-version", old)] {
             let p = d.path().join(format!("{name}.bin"));
             fs::write(&p, reseal(b)).unwrap();
             assert!(load(&p).is_err(), "wrong {name}");

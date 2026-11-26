@@ -32,6 +32,18 @@ pub fn capacity_free(path: &str) -> (u64, u64) {
     }
 }
 
+/// Allocation unit used for cloud drives, whose sizes are not on-disk clusters.
+pub const CLOUD_UNIT: u64 = 4096;
+
+/// Bytes per allocation unit the index keeps for a volume: its cluster, and at least `CLOUD_UNIT` for cloud drives.
+pub fn alloc_unit(cluster: u64, cloud: bool) -> u64 {
+    if cloud {
+        cluster.max(CLOUD_UNIT)
+    } else {
+        cluster
+    }
+}
+
 /// Bytes per cluster of the volume holding `path` (letter based; 4096 when unknown).
 pub fn cluster_size(path: &std::path::Path) -> u64 {
     let s = path.to_string_lossy();
@@ -114,6 +126,14 @@ mod tests {
         assert!(is_cloud("Google Drive", "FAT32"));
         assert!(is_cloud("google drive", "NTFS"));
         assert!(!is_cloud("Datos", "NTFS"));
+    }
+
+    #[test]
+    fn alloc_unit_of_cloud_drives_is_4k() {
+        assert_eq!(alloc_unit(512, true), CLOUD_UNIT);
+        assert_eq!(alloc_unit(512, false), 512);
+        assert_eq!(alloc_unit(4096, false), 4096);
+        assert_eq!(alloc_unit(65536, true), 65536);
     }
 
     #[test]

@@ -37,7 +37,7 @@ use crate::model::{AppStatus, Category, EntryRow, Mode, Phase, SearchPage, SortK
 use crate::query::{parse, Clock};
 use crate::search::{merge, search};
 use crate::settings::Settings;
-use crate::volumes::{capacity_free, cluster_size, default_selection, list_volumes, volume_serial};
+use crate::volumes::{alloc_unit, capacity_free, cluster_size, default_selection, list_volumes, volume_serial};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -741,7 +741,7 @@ impl Engine {
             if background && !vol.cloud {
                 set_background(true);
             }
-            let scanned = scan_walk(&vol.root, &vol.root_name, cluster_size(&vol.root), background, vol.cloud, &on_progress, &cancel);
+            let scanned = scan_walk(&vol.root, &vol.root_name, alloc_unit(cluster_size(&vol.root), vol.cloud), background, vol.cloud, &on_progress, &cancel);
             if background && !vol.cloud {
                 set_background(false);
             }
@@ -888,7 +888,7 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn rescan_for_test(&self, letter: &str) {
         let v = self.find_active(letter).expect("an active volume");
-        let idx = scan_walk(&v.root, &v.root_name, cluster_size(&v.root), false, v.cloud, &|_| {}, &AtomicBool::new(false)).expect("a pass");
+        let idx = scan_walk(&v.root, &v.root_name, alloc_unit(cluster_size(&v.root), v.cloud), false, v.cloud, &|_| {}, &AtomicBool::new(false)).expect("a pass");
         let cancel = lock(&v.run).cancel.clone();
         assert!(self.install(&v, &cancel, idx, Instant::now(), true, None));
     }
@@ -1130,7 +1130,7 @@ impl Engine {
     /// `rescan` went by (cloud drives). Paths are batched for up to a second, applied under the write lock, and
     /// the window hears about it at most every 500 ms.
     fn follow_walk(&self, vol: &Vol, cancel: &AtomicBool, rx: &mpsc::Receiver<WalkEvent>, rescan: Option<Duration>) -> Live {
-        let cluster = cluster_size(&vol.root);
+        let cluster = alloc_unit(cluster_size(&vol.root), vol.cloud);
         let started = Instant::now();
         let mut throttle = Throttle::new(CHANGED_MS);
         let mut pending = false;

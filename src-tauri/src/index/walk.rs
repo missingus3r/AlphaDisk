@@ -24,11 +24,11 @@ const PROGRESS_EVERY: u64 = 50_000;
 /// Seconds between 1601-01-01 and 1970-01-01.
 const FILETIME_UNIX_DELTA: i64 = 11_644_473_600;
 
-fn round_up(size: u64, cluster: u64) -> u64 {
-    if cluster == 0 || size == 0 {
+fn round_up(size: u64, unit: u64) -> u64 {
+    if unit == 0 || size == 0 {
         size
     } else {
-        size.div_ceil(cluster).saturating_mul(cluster)
+        size.div_ceil(unit).saturating_mul(unit)
     }
 }
 
@@ -151,7 +151,7 @@ pub fn under_cloud_internal(root: &Path, p: &Path) -> bool {
 /// Walks `root` with a thread pool and returns a finalized index named `root_name`. `background`: the pool's
 /// threads run at background priority (the caller sets its own). `cloud`: the volume is a cloud drive, whose
 /// internal `.Encrypted` folder at the root is skipped.
-pub fn scan_walk(root: &Path, root_name: &str, cluster: u64, background: bool, cloud: bool, progress: &dyn Fn(ScanProgress), cancel: &AtomicBool) -> io::Result<Index> {
+pub fn scan_walk(root: &Path, root_name: &str, unit: u64, background: bool, cloud: bool, progress: &dyn Fn(ScanProgress), cancel: &AtomicBool) -> io::Result<Index> {
     let interrupted = || io::Error::new(io::ErrorKind::Interrupted, "scan cancelled");
     if cancel.load(Ordering::Relaxed) {
         return Err(interrupted());
@@ -197,7 +197,7 @@ pub fn scan_walk(root: &Path, root_name: &str, cluster: u64, background: bool, c
             }
             let is_dir = r.attrs & FILE_ATTRIBUTE_DIRECTORY != 0;
             let flags = Flags(attr_flags(r.attrs));
-            let (size, alloc) = if is_dir { (0, 0) } else { (r.size, round_up(r.size, cluster)) };
+            let (size, alloc) = if is_dir { (0, 0) } else { (r.size, round_up(r.size, unit)) };
             let id = idx.add(NewEntry { parent: l.parent, name: &r.name, size, alloc, mtime: r.mtime, flags });
             if is_dir {
                 if r.attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
@@ -241,23 +241,23 @@ fn mtime_of(m: &std::fs::Metadata) -> i64 {
 }
 
 /// Metadata of a path without following links (`None` when it does not exist or cannot be read).
-pub fn stat_path(p: &Path, cluster: u64) -> Option<PathMeta> {
+pub fn stat_path(p: &Path, unit: u64) -> Option<PathMeta> {
     let m = std::fs::symlink_metadata(p).ok()?;
     let is_dir = m.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0;
     let size = if is_dir { 0 } else { m.len() };
     let reparse = m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
-    Some(PathMeta { is_dir, size, alloc: if is_dir { 0 } else { round_up(size, cluster) }, mtime: mtime_of(&m), reparse })
+    Some(PathMeta { is_dir, size, alloc: if is_dir { 0 } else { round_up(size, unit) }, mtime: mtime_of(&m), reparse })
 }
 
 /// The entries of folder `dir` with their metadata, from the disk (empty when it cannot be read).
-pub fn list_dir_metas(dir: &Path, cluster: u64) -> Vec<(String, PathMeta)> {
+pub fn list_dir_metas(dir: &Path, unit: u64) -> Vec<(String, PathMeta)> {
     let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
-    rd.flatten().filter_map(|e| Some((e.file_name().to_string_lossy().into_owned(), stat_path(&e.path(), cluster)?))).collect()
+    rd.flatten().filter_map(|e| Some((e.file_name().to_string_lossy().into_owned(), stat_path(&e.path(), unit)?))).collect()
 }
 
 /// What each changed path is now on the disk (`None`: gone). Read without the index's lock.
-pub fn stat_all(changed: &[PathBuf], cluster: u64) -> HashMap<PathBuf, Option<PathMeta>> {
-    changed.iter().map(|p| (p.clone(), stat_path(p, cluster))).collect()
+pub fn stat_all(changed: &[PathBuf], unit: u64) -> HashMap<PathBuf, Option<PathMeta>> {
+    changed.iter().map(|p| (p.clone(), stat_path(p, unit))).collect()
 }
 
 /// The changed paths that are folders on the disk (not links) the index does not hold as folders: their
@@ -285,14 +285,14 @@ pub fn new_dirs(idx: &Index, root: &Path, metas: &HashMap<PathBuf, Option<PathMe
 
 /// The listings of `dirs` and of every folder under them (not following links), from the disk. Read without
 /// the index's lock.
-pub fn list_trees(dirs: &[PathBuf], cluster: u64) -> HashMap<PathBuf, Vec<(String, PathMeta)>> {
+pub fn list_trees(dirs: &[PathBuf], unit: u64) -> HashMap<PathBuf, Vec<(String, PathMeta)>> {
     let mut out = HashMap::new();
     let mut todo: Vec<PathBuf> = dirs.to_vec();
     while let Some(d) = todo.pop() {
         if out.contains_key(&d) {
             continue;
         }
-        let entries = list_dir_metas(&d, cluster);
+        let entries = list_dir_metas(&d, unit);
         todo.extend(entries.iter().filter(|(_, m)| m.is_dir && !m.reparse).map(|(n, _)| d.join(n)));
         out.insert(d, entries);
     }
@@ -432,9 +432,9 @@ mod tests {
     use std::fs;
     use std::process::Command;
 
-    fn scan(root: &Path, cluster: u64) -> Index {
+    fn scan(root: &Path, unit: u64) -> Index {
         let name = root.to_string_lossy().to_string();
-        scan_walk(root, &name, cluster, false, false, &|_| {}, &AtomicBool::new(false)).unwrap()
+        scan_walk(root, &name, unit, false, false, &|_| {}, &AtomicBool::new(false)).unwrap()
     }
 
     #[test]
