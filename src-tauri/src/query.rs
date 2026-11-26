@@ -2,7 +2,7 @@
 //!
 //! `parse` never fails: whatever it does not understand becomes a plain term. All text is lowercased
 //! with `to_lowercase` (Unicode) and compared against the index's lowercase names.
-use crate::index::{EntryId, Index, ROOT};
+use crate::index::{ext_of_bytes, EntryId, Index, ROOT};
 use crate::model::Category;
 use memchr::memmem::Finder;
 
@@ -51,7 +51,7 @@ pub struct Query {
 /// `en:` resolved against an index.
 pub(crate) enum Under {
     /// Some strict ancestor folder has this lowercase name.
-    Name(Vec<u8>),
+    Name(String),
     /// This folder is a strict ancestor (`None`: path not found, nothing matches).
     Dir(Option<EntryId>),
 }
@@ -416,7 +416,7 @@ impl Query {
                 if u.contains(':') || u.starts_with('\\') {
                     Under::Dir(idx.find_path(u))
                 } else {
-                    Under::Name(u.as_bytes().to_vec())
+                    Under::Name(u.clone())
                 }
             })
             .collect()
@@ -424,10 +424,11 @@ impl Query {
 
     /// Full test of one entry. Resolves `en:` paths on every call: use `search` for bulk work.
     pub fn matches(&self, idx: &Index, id: EntryId) -> bool {
-        self.matches_with(idx, id, &self.resolve(idx))
+        self.matches_with(idx, id, &self.resolve(idx), &mut String::new())
     }
 
-    pub(crate) fn matches_with(&self, idx: &Index, id: EntryId, under: &[Under]) -> bool {
+    /// `buf`: scratch for the lowercase name (one per thread; no allocation once it has room).
+    pub(crate) fn matches_with(&self, idx: &Index, id: EntryId, under: &[Under], buf: &mut String) -> bool {
         if id == ROOT || (id as usize) >= idx.len() || !idx.is_live(id) {
             return false;
         }
@@ -452,21 +453,22 @@ impl Query {
         if !self.cats.is_empty() && !self.cats.contains(&idx.category(id)) {
             return false;
         }
-        if !self.exts.is_empty() {
-            let e = idx.ext(id);
-            if !self.exts.iter().any(|x| x == e) {
+        // The lowercase name, once and only when a filter reads it.
+        if !self.exts.is_empty() || !self.name_f.is_empty() || !self.excl_f.is_empty() || !self.globs.is_empty() {
+            let named = idx.with_lower(id, buf, |low| {
+                if !self.exts.is_empty() {
+                    let e = if idx.is_dir(id) { &[][..] } else { ext_of_bytes(low) };
+                    if !self.exts.iter().any(|x| x.as_bytes() == e) {
+                        return false;
+                    }
+                }
+                self.name_f.iter().all(|f| f.find(low).is_some())
+                    && !self.excl_f.iter().any(|f| f.find(low).is_some())
+                    && self.globs.iter().all(|g| glob_match(g.as_bytes(), low))
+            });
+            if !named {
                 return false;
             }
-        }
-        let low = idx.lower_bytes(id);
-        if self.name_f.iter().any(|f| f.find(low).is_none()) {
-            return false;
-        }
-        if self.excl_f.iter().any(|f| f.find(low).is_some()) {
-            return false;
-        }
-        if self.globs.iter().any(|g| !glob_match(g.as_bytes(), low)) {
-            return false;
         }
         for u in under {
             let ok = match u {
@@ -476,7 +478,7 @@ impl Query {
                     let mut cur = idx.parent(id);
                     let mut found = false;
                     for _ in 0..4096 {
-                        if idx.lower_bytes(cur) == n.as_slice() {
+                        if idx.lower_eq(cur, n) {
                             found = true;
                             break;
                         }
@@ -502,13 +504,13 @@ impl Query {
     }
 
     /// Match quality against the name of the first positive term, phrase or glob:
-    /// 0 exact, 1 prefix, 2 contains (also 0 when there is nothing to rank by).
-    pub(crate) fn rank(&self, idx: &Index, id: EntryId) -> u8 {
+    /// 0 exact, 1 prefix, 2 contains (also 0 when there is nothing to rank by). `buf`: scratch for the
+    /// lowercase name.
+    pub(crate) fn rank(&self, idx: &Index, id: EntryId, buf: &mut String) -> u8 {
         let first = self.terms.first().or_else(|| self.phrases.first());
         match first {
             None => 0,
-            Some(t) => {
-                let low = idx.lower_bytes(id);
+            Some(t) => idx.with_lower(id, buf, |low| {
                 if low == t.as_bytes() {
                     0
                 } else if low.starts_with(t.as_bytes()) {
@@ -516,7 +518,7 @@ impl Query {
                 } else {
                     2
                 }
-            }
+            }),
         }
     }
 }

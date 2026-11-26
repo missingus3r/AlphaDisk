@@ -33,7 +33,7 @@ fn round_up(size: u64, unit: u64) -> u64 {
 }
 
 /// Category of a file by its extension, lowercased on the stack: no allocation per file of the walk.
-fn category_of(name: &str) -> Category {
+pub(crate) fn category_of(name: &str) -> Category {
     let ext = match name.rfind('.') {
         Some(p) if p > 0 => &name[p + 1..],
         _ => "",
@@ -340,19 +340,19 @@ struct Kids(HashMap<EntryId, HashMap<String, EntryId>>);
 
 impl Kids {
     fn get(&mut self, idx: &Index, dir: EntryId, name: &str) -> Option<EntryId> {
-        let map = self.0.entry(dir).or_insert_with(|| idx.children(dir).into_iter().map(|c| (idx.name_lower(c).to_string(), c)).collect());
+        let map = self.0.entry(dir).or_insert_with(|| idx.children(dir).into_iter().map(|c| (idx.name_lower(c).into_owned(), c)).collect());
         map.get(&name.to_lowercase()).copied()
     }
 
     fn added(&mut self, idx: &Index, dir: EntryId, id: EntryId) {
         if let Some(m) = self.0.get_mut(&dir) {
-            m.insert(idx.name_lower(id).to_string(), id);
+            m.insert(idx.name_lower(id).into_owned(), id);
         }
     }
 
     fn removed(&mut self, idx: &Index, dir: EntryId, id: EntryId) {
         if let Some(m) = self.0.get_mut(&dir) {
-            m.remove(idx.name_lower(id));
+            m.remove(idx.name_lower(id).as_ref());
         }
         self.0.remove(&id);
     }

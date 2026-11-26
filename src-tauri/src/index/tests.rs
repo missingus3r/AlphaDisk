@@ -1,6 +1,113 @@
 use super::*;
 use crate::model::Category;
+use crate::query::{parse, Clock};
 use crate::testutil::{fake_index, realistic_index};
+use std::borrow::Cow;
+
+fn name_state(idx: &Index, id: EntryId) -> u8 {
+    idx.cat[id as usize] & NAME_BITS
+}
+
+#[test]
+fn lowercase_states_by_name() {
+    let cases = [
+        ("readme.txt", NAME_SAME),
+        ("README.TXT", NAME_FOLD),
+        ("Año.txt", NAME_FOLD),
+        ("ÑANDÚ.txt", NAME_COPY),
+        ("ÁRBOL.txt", NAME_COPY),
+        ("İstanbul.txt", NAME_COPY_LEN),
+        ("ẞ.txt", NAME_COPY_LEN),
+    ];
+    let mut idx = Index::new("C:");
+    let mut ids = Vec::new();
+    for (name, state) in cases {
+        let lower = name.to_lowercase();
+        let before = idx.arena.len();
+        let id = idx.add(NewEntry { parent: ROOT, name, size: 1, alloc: 1, mtime: 0, flags: Flags(0) });
+        let grew = idx.arena.len() - before;
+        let want = if matches!(state, NAME_SAME | NAME_FOLD) { name.len() } else { name.len() + lower.len() };
+        assert_eq!(grew, want, "{name}: arena growth");
+        ids.push(id);
+    }
+    assert_eq!("İstanbul.txt".to_lowercase().len(), "İstanbul.txt".len() + 1);
+    assert_eq!("ẞ.txt".to_lowercase().len(), "ẞ.txt".len() - 1);
+    idx.finalize();
+    let mut buf = String::new();
+    for ((name, state), id) in cases.into_iter().zip(ids) {
+        let lower = name.to_lowercase();
+        assert_eq!(name_state(&idx, id), state, "{name}: state");
+        assert_eq!(idx.name(id), name);
+        assert_eq!(idx.name_lower(id), lower, "{name}: name_lower");
+        assert_eq!(matches!(idx.name_lower(id), Cow::Borrowed(_)), state != NAME_FOLD, "{name}: borrowed unless folded");
+        assert_eq!(idx.lower_into(id, &mut buf), lower, "{name}: lower_into");
+        assert!(idx.lower_eq(id, &lower), "{name}: lower_eq");
+        assert!(!idx.lower_eq(id, &lower[..lower.len() - 1]), "{name}: lower_eq of a shorter name");
+        let head: String = lower.chars().take(2).collect();
+        assert!(idx.lower_starts_with(id, &head), "{name}: lower_starts_with {head:?}");
+        assert!(idx.lower_ends_with(id, ".txt"), "{name}: lower_ends_with");
+        assert!(!idx.lower_ends_with(id, ".pdf"), "{name}: not .pdf");
+        assert_eq!(idx.ext(id), "txt", "{name}: ext");
+        assert_eq!(idx.category(id), Category::Docs, "{name}: category");
+        assert_eq!(idx.low_len.contains_key(&id), state == NAME_COPY_LEN, "{name}: low_len");
+    }
+}
+
+#[test]
+fn names_change_state_on_rename() {
+    let clock = Clock { now: 1_795_629_600, utc_offset_secs: 0 };
+    let mut idx = fake_index(&[("C:\\d\\foto.jpg", 10, 0), ("C:\\d\\b.txt", 5, 0)]);
+    let d = idx.find_path("C:\\d").unwrap();
+    let id = idx.find_path("C:\\d\\foto.jpg").unwrap();
+    let b = idx.find_path("C:\\d\\b.txt").unwrap();
+    let check = |idx: &Index, id: EntryId, name: &str, state: u8| {
+        let lower = name.to_lowercase();
+        assert_eq!(idx.name(id), name);
+        assert_eq!(name_state(idx, id), state, "{name}: state");
+        assert_eq!(idx.name_lower(id), lower, "{name}: name_lower");
+        assert!(parse(name, &clock).matches(idx, id), "{name}: found by its own name");
+        assert_eq!(idx.cmp_lower(id, idx, b), lower.as_str().cmp("b.txt"), "{name} vs b.txt");
+        assert_eq!(idx.cmp_lower(b, idx, id), "b.txt".cmp(lower.as_str()), "b.txt vs {name}");
+        assert_eq!(idx.low_len.contains_key(&id), state == NAME_COPY_LEN, "{name}: low_len");
+        assert_eq!(idx.category(id), Category::Images, "{name}: category");
+    };
+    check(&idx, id, "foto.jpg", NAME_SAME);
+    for (name, state) in [("FOTO.JPG", NAME_FOLD), ("Ñandú.jpg", NAME_COPY), ("İstanbul.jpg", NAME_COPY_LEN), ("foto.jpg", NAME_SAME)] {
+        idx.rename(id, d, name);
+        check(&idx, id, name, state);
+        assert_eq!(idx.subtree(d).by_cat[Category::Images as usize], 10, "{name}: totals");
+    }
+    idx.rename(id, d, "İstanbul.jpg");
+    let new = idx.insert(NewEntry { parent: d, name: "Ñandú2.JPG", size: 7, alloc: 7, mtime: 0, flags: Flags(0) });
+    check(&idx, new, "Ñandú2.JPG", NAME_COPY);
+    check(&idx, id, "İstanbul.jpg", NAME_COPY_LEN);
+
+    let mut bytes = Vec::new();
+    idx.write_to(&mut bytes).unwrap();
+    let back = Index::read_from(&mut bytes.as_slice()).unwrap();
+    let live: Vec<EntryId> = (0..idx.len() as EntryId).filter(|&i| idx.is_live(i)).collect();
+    assert_eq!(back.len(), live.len());
+    for (new_id, &old) in live.iter().enumerate() {
+        let new_id = new_id as EntryId;
+        assert_eq!(back.name(new_id), idx.name(old));
+        assert_eq!(back.name_lower(new_id), idx.name_lower(old), "{}", idx.path(old));
+        assert_eq!(name_state(&back, new_id), name_state(&idx, old), "{}", idx.path(old));
+        assert_eq!(back.category(new_id), idx.category(old), "{}", idx.path(old));
+        assert_eq!(back.low_len.contains_key(&new_id), idx.low_len.contains_key(&old), "{}", idx.path(old));
+    }
+    let ist = back.find_path("C:\\d\\İSTANBUL.JPG").unwrap();
+    assert_eq!(back.name(ist), "İstanbul.jpg");
+}
+
+#[test]
+fn cmp_lower_matches_lowercase_strings() {
+    let idx = realistic_index(3_000);
+    let n = idx.len();
+    for i in 0..n {
+        let (a, b) = (i as EntryId, (i * 7 % n) as EntryId);
+        assert_eq!(idx.cmp_lower(a, &idx, b), idx.name_lower(a).cmp(&idx.name_lower(b)), "{:?} vs {:?}", idx.name(a), idx.name(b));
+    }
+}
 
 fn two_files() -> Index {
     fake_index(&[("C:\\a\\x.mp4", 4096, 1), ("C:\\a\\b\\y.png", 8192, 2)])
@@ -249,7 +356,7 @@ fn mtime_out_of_range_saturates() {
 }
 
 /// Layout tasks lower this; the final value is 70.0.
-const MAX_B_PER_ENTRY: f64 = 95.1;
+const MAX_B_PER_ENTRY: f64 = 76.2;
 
 #[test]
 fn heap_bytes_per_entry_realistic() {

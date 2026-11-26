@@ -118,8 +118,7 @@ fn classify(name: &str, is_dir: bool) -> Option<Hit> {
 /// Where no project is looked for: `AppData` anywhere, and `Windows` and `Program Files*` at the top of a
 /// drive (installed tools ship `package.json` files there and would flood the list).
 fn is_zone(idx: &Index, id: EntryId) -> bool {
-    let n = idx.name_lower(id);
-    n == "appdata" || (idx.parent(id) == ROOT && (n == "windows" || n.starts_with("program files")))
+    idx.lower_eq(id, "appdata") || (idx.parent(id) == ROOT && (idx.lower_eq(id, "windows") || idx.lower_starts_with(id, "program files")))
 }
 
 /// True when `start` or a folder above it is a heavy folder, a `.git` or a zone: nothing in there can be a
@@ -130,7 +129,7 @@ fn is_shut(idx: &Index, heavy: &HashSet<EntryId>, start: EntryId) -> bool {
         if cur == ROOT {
             return false;
         }
-        if heavy.contains(&cur) || idx.name_lower(cur) == ".git" || is_zone(idx, cur) {
+        if heavy.contains(&cur) || idx.lower_eq(cur, ".git") || is_zone(idx, cur) {
             return true;
         }
         cur = idx.parent(cur);
@@ -152,7 +151,7 @@ fn owner_of(idx: &Index, owner: &mut [u32], by_dir: &HashMap<EntryId, u32>, heav
         if o != UNKNOWN {
             break o;
         }
-        if cur != ROOT && (heavy.contains(&cur) || idx.name_lower(cur) == ".git") {
+        if cur != ROOT && (heavy.contains(&cur) || idx.lower_eq(cur, ".git")) {
             owner[cur as usize] = SHUT;
             break SHUT;
         }
@@ -178,7 +177,8 @@ pub fn detect_projects(idx: &Index) -> Vec<Project> {
     let hits: Vec<(EntryId, Hit)> = (1..idx.len() as u32)
         .into_par_iter()
         .filter(|&id| idx.is_live(id))
-        .filter_map(|id| classify(idx.name_lower(id), idx.is_dir(id)).map(|h| (id, h)))
+        .map_init(String::new, |buf, id| classify(idx.lower_into(id, buf), idx.is_dir(id)).map(|h| (id, h)))
+        .flatten()
         .collect();
 
     // Marker files by the folder that holds them, and the neighbours the conditional folders need.
@@ -245,7 +245,7 @@ pub fn detect_projects(idx: &Index) -> Vec<Project> {
     for (&h, &kind) in &heavy {
         let mut cur = idx.parent(h);
         for _ in 0..4096 {
-            if cur == ROOT || heavy_ids.contains(&cur) || idx.name_lower(cur) == ".git" || is_zone(idx, cur) {
+            if cur == ROOT || heavy_ids.contains(&cur) || idx.lower_eq(cur, ".git") || is_zone(idx, cur) {
                 break;
             }
             if let Some(&p) = by_dir.get(&cur) {
@@ -302,7 +302,8 @@ pub fn filter_projects<'a>(idx: &Index, projects: &'a [Project], filter: &Query)
         return projects.iter().collect();
     }
     let under = filter.resolve(idx);
-    projects.iter().filter(|p| filter.matches_with(idx, p.id, &under)).collect()
+    let mut buf = String::new();
+    projects.iter().filter(|p| filter.matches_with(idx, p.id, &under, &mut buf)).collect()
 }
 
 #[cfg(test)]

@@ -1,6 +1,69 @@
 //! Test helpers shared by unit tests of other modules.
 use crate::index::{EntryId, Flags, Index, NewEntry, ROOT};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+/// The system allocator, counting the allocations (and reallocations) of the threads `allocations_in` marks.
+struct Counting;
+
+static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// Constant and without a destructor: reading it never allocates, so the allocator can.
+    static COUNTED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn count_one() {
+    if COUNTED.try_with(Cell::get).unwrap_or(false) {
+        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count_one();
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        count_one();
+        unsafe { System.alloc_zeroed(layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        count_one();
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static COUNTING: Counting = Counting;
+
+/// One count at a time: the counter is shared.
+static ONE_COUNT: Mutex<()> = Mutex::new(());
+
+fn mark(on: bool) {
+    COUNTED.with(|c| c.set(on));
+}
+
+/// Allocations `f` makes on the calling thread and on a 2-thread rayon pool it runs in (`pool.install`).
+pub fn allocations_in<R: Send>(f: impl FnOnce() -> R + Send) -> (R, u64) {
+    let _one = ONE_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).start_handler(|_| mark(true)).build().expect("a 2-thread pool");
+    // Every worker has started (and is marked) before counting begins.
+    pool.broadcast(|_| ());
+    mark(true);
+    let before = ALLOCATIONS.load(Ordering::SeqCst);
+    let out = pool.install(f);
+    let n = ALLOCATIONS.load(Ordering::SeqCst) - before;
+    mark(false);
+    pool.broadcast(|_| mark(false));
+    (out, n)
+}
 
 /// Builds a finalized index with root `"C:"` from `(path, size, mtime)` files (alloc = size).
 /// Paths look like `C:\a\b\f.txt`; intermediate folders are created.

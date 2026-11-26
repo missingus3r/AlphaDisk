@@ -174,7 +174,7 @@ fn named_dirs(idx: &Index, root: &str, names: &[&str], depth: usize) -> Vec<Entr
                 if !idx.is_dir(c) {
                     continue;
                 }
-                if names.contains(&idx.name_lower(c)) {
+                if names.iter().any(|n| idx.lower_eq(c, n)) {
                     found.push(c);
                 } else {
                     next.push(c);

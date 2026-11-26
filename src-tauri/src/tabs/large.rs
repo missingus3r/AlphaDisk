@@ -23,7 +23,7 @@ pub fn page_of(idx: &Index, sorted: &[EntryId], filter: &Query, offset: usize, l
         return (sorted.len() as u64, slice(sorted));
     }
     let under = filter.resolve(idx);
-    let hits: Vec<EntryId> = sorted.par_iter().copied().filter(|&id| filter.matches_with(idx, id, &under)).collect();
+    let hits: Vec<EntryId> = sorted.par_iter().copied().map_init(String::new, |buf, id| filter.matches_with(idx, id, &under, buf).then_some(id)).flatten().collect();
     (hits.len() as u64, slice(&hits))
 }
 

@@ -1,8 +1,9 @@
 //! Parallel scan of the in-memory index.
 //!
 //! Entries are scanned in blocks of 64 k ids on the rayon pool (cheap column filters first, then
-//! `memchr::memmem` over the lowercase name bytes). Each hit carries a precomputed numeric sort key so
-//! the final `par_sort_unstable_by` rarely touches the index again.
+//! `memchr::memmem` over the lowercase name bytes, lowercased on the fly where the index keeps no copy, with
+//! one scratch buffer per block). Each hit carries a precomputed numeric sort key so the final
+//! `par_sort_unstable_by` rarely touches the index again; ties compare lowercase names in place (`cmp_lower`).
 use crate::index::{EntryId, Index};
 use crate::model::SortKey;
 use crate::query::Query;
@@ -37,9 +38,10 @@ pub fn search(idx: &Index, q: &Query, sort: SortKey, cancel: &(dyn Fn() -> bool 
             }
             let (lo, hi) = (b * BLOCK, ((b + 1) * BLOCK).min(n));
             let mut out = Vec::new();
+            let mut buf = String::new();
             for id in lo as u32..hi as u32 {
-                if q.matches_with(idx, id, &under) {
-                    out.push((sort_key(idx, q, sort, id), id));
+                if q.matches_with(idx, id, &under, &mut buf) {
+                    out.push((sort_key(idx, q, sort, id, &mut buf), id));
                 }
             }
             Some(out)
@@ -58,9 +60,7 @@ pub fn search(idx: &Index, q: &Query, sort: SortKey, cancel: &(dyn Fn() -> bool 
         return Some(keyed.into_iter().map(|(_, id)| id).collect());
     }
     hits.par_sort_unstable_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| idx.name_lower(a.1).cmp(idx.name_lower(b.1)))
-            .then(a.1.cmp(&b.1))
+        a.0.cmp(&b.0).then_with(|| idx.cmp_lower(a.1, idx, b.1)).then(a.1.cmp(&b.1))
     });
     Some(hits.into_iter().map(|(_, id)| id).collect())
 }
@@ -73,10 +73,10 @@ fn alloc_of(idx: &Index, id: EntryId) -> u64 {
     }
 }
 
-/// Ascending key; 0 for sorts that compare names or paths instead.
-pub(crate) fn sort_key(idx: &Index, q: &Query, sort: SortKey, id: EntryId) -> u64 {
+/// Ascending key; 0 for sorts that compare names or paths instead. `buf`: scratch for the lowercase name.
+pub(crate) fn sort_key(idx: &Index, q: &Query, sort: SortKey, id: EntryId, buf: &mut String) -> u64 {
     match sort {
-        SortKey::Match => ((q.rank(idx, id) as u64) << 62) | desc(alloc_of(idx, id)),
+        SortKey::Match => ((q.rank(idx, id, buf) as u64) << 62) | desc(alloc_of(idx, id)),
         SortKey::Size => desc(alloc_of(idx, id)),
         // Newest first: flip the sign bit to order i64 as u64, then invert.
         SortKey::Date => !((idx.mtime(id) as u64) ^ (1 << 63)),
@@ -100,18 +100,18 @@ pub(crate) fn merge(per: &[(u32, &Index, Vec<EntryId>)], q: &Query, sort: SortKe
     if let [(pos, _, ids)] = per {
         return Some(ids.iter().map(|&id| (*pos, id)).collect());
     }
-    let head = |v: usize, at: usize| -> Option<Head> {
+    let mut buf = String::new();
+    let mut head = |v: usize, at: usize| -> Option<Head> {
         let (_, idx, ids) = &per[v];
         let &id = ids.get(at)?;
-        Some(if sort == SortKey::Path { Head { at, key: 0, path: idx.path(id).to_lowercase() } } else { Head { at, key: sort_key(idx, q, sort, id), path: String::new() } })
+        Some(if sort == SortKey::Path { Head { at, key: 0, path: idx.path(id).to_lowercase() } } else { Head { at, key: sort_key(idx, q, sort, id, &mut buf), path: String::new() } })
     };
     // Whether volume `a`'s head goes before volume `b`'s (ties keep the lower slot, which comes first).
     let before = |a: usize, ha: &Head, b: usize, hb: &Head| -> bool {
         if sort == SortKey::Path {
             return ha.path < hb.path;
         }
-        let name = |v: usize, h: &Head| per[v].1.name_lower(per[v].2[h.at]);
-        ha.key.cmp(&hb.key).then_with(|| name(a, ha).cmp(name(b, hb))).is_lt()
+        ha.key.cmp(&hb.key).then_with(|| per[a].1.cmp_lower(per[a].2[ha.at], per[b].1, per[b].2[hb.at])).is_lt()
     };
     let mut heads: Vec<Option<Head>> = (0..per.len()).map(|v| head(v, 0)).collect();
     let total: usize = per.iter().map(|p| p.2.len()).sum();
@@ -256,6 +256,21 @@ mod tests {
         let q = parse("foto", &clock());
         assert!(search(&idx, &q, SortKey::Match, &|| true).is_none());
         assert_eq!(search(&idx, &q, SortKey::Match, &|| false).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn search_allocates_per_block_not_per_entry() {
+        // The counter sees what the pool's threads allocate.
+        let (v, allocs) = crate::testutil::allocations_in(|| (0..5_000u32).into_par_iter().map(|i| vec![i; 4]).collect::<Vec<_>>());
+        assert!(v.len() == 5_000 && allocs >= 5_000, "{allocs} allocations counted for 5000 vectors");
+        let idx = crate::testutil::realistic_index(300_000);
+        let q = parse("e", &clock());
+        for sort in [SortKey::Match, SortKey::Name] {
+            let (hits, allocs) = crate::testutil::allocations_in(|| search(&idx, &q, sort, &|| false).unwrap().len());
+            println!("{sort:?}: {hits} hits, {allocs} allocations");
+            assert!(hits > 100_000, "{sort:?}: {hits} hits");
+            assert!(allocs < 2_000, "{sort:?}: {allocs} allocations for {hits} hits");
+        }
     }
 
     /// Release only: `cargo test --release --lib search_1_5m_p95 -- --ignored --nocapture`. The 50 ms goal is

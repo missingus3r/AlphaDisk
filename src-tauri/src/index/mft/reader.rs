@@ -10,7 +10,6 @@
 //! 3. Extension records add their names and sizes to their base record. Parents are resolved at the end:
 //!    an entry whose parent is not an in-use folder (or that sits in a loop) goes under `ROOT`.
 use super::{parse_attr_list, parse_boot, parse_record, DataRuns, Extent, FileName, MftError, NtfsGeometry, RawRecord};
-use crate::categories::classify_ext;
 use crate::index::{EntryId, Flags, Index, NewEntry, ScanProgress, ROOT};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -467,7 +466,7 @@ impl Builder {
                 let p = &mut self.progress;
                 p.files += 1;
                 p.bytes += b.alloc;
-                p.by_cat[classify_ext(self.idx.ext(id)) as usize] += b.alloc;
+                p.by_cat[crate::index::walk::category_of(&n.name) as usize] += b.alloc;
             }
         }
     }

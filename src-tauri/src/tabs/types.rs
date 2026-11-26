@@ -2,6 +2,7 @@
 use crate::index::{Flags, Index, ROOT};
 use crate::model::CATEGORY_COUNT;
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// Extensions kept per category; the rest are summed into `OTHERS`.
@@ -31,7 +32,8 @@ pub struct CatTotal {
 /// Allocated bytes of every counted file (live, no secondary hard links) by category, largest category
 /// first; inside each, the top 50 extensions largest first, then `(otras)` when there are more.
 pub fn types(idx: &Index) -> Vec<CatTotal> {
-    let mut per: HashMap<(u8, &str), (u64, u64)> = HashMap::new();
+    // `IMG.JPG` and `foto.jpg` share the key `jpg` (owned only when the extension had capitals).
+    let mut per: HashMap<(u8, Cow<str>), (u64, u64)> = HashMap::new();
     for id in 1..idx.len() as u32 {
         if id == ROOT || !idx.is_live(id) || idx.is_dir(id) || idx.flags(id).has(Flags::LINK_SECONDARY) {
             continue;
@@ -42,7 +44,7 @@ pub fn types(idx: &Index) -> Vec<CatTotal> {
     }
     let mut cats: Vec<Vec<ExtTotal>> = (0..CATEGORY_COUNT).map(|_| Vec::new()).collect();
     for ((cat, ext), (bytes, files)) in per {
-        let ext = if ext.is_empty() { NO_EXT.to_string() } else { ext.to_string() };
+        let ext = if ext.is_empty() { NO_EXT.to_string() } else { ext.into_owned() };
         cats[cat as usize].push(ExtTotal { ext, bytes, files });
     }
     let mut out: Vec<CatTotal> = cats
@@ -66,6 +68,8 @@ pub fn types(idx: &Index) -> Vec<CatTotal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Category;
+    use crate::query::{parse, Clock};
     use crate::testutil::fake_index;
 
     #[test]
@@ -89,6 +93,19 @@ mod tests {
         // Largest category first, and inside it largest extension first.
         assert!(t.windows(2).all(|w| w[0].bytes >= w[1].bytes));
         assert_eq!(t[0].exts[0], ExtTotal { ext: "mp4".into(), bytes: 300, files: 1 });
+    }
+
+    #[test]
+    fn types_merge_extension_case() {
+        let idx = fake_index(&[("C:\\a\\IMG.JPG", 100, 0), ("C:\\a\\foto.jpg", 50, 0)]);
+        let t = types(&idx);
+        let images: Vec<&CatTotal> = t.iter().filter(|c| c.cat == Category::Images as u8).collect();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].exts, [ExtTotal { ext: "jpg".into(), bytes: 150, files: 2 }]);
+        let q = parse("ext:jpg", &Clock { now: 1_795_629_600, utc_offset_secs: 0 });
+        for p in ["C:\\a\\IMG.JPG", "C:\\a\\foto.jpg"] {
+            assert!(q.matches(&idx, idx.find_path(p).unwrap()), "{p}");
+        }
     }
 
     #[test]
