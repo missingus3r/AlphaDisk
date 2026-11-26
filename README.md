@@ -58,7 +58,7 @@ Measured on the development machine (a 1 TB C: drive with 3.8 million files, as 
 | --- | --- |
 | Full index of C: | 7.1 s |
 | Data on screen when reopening | 0.87 s |
-| Search (95th percentile) | 26 ms |
+| Search (95th percentile), on a synthetic index of 1.5 million entries | 26 ms |
 | A file change shows up | about 0.2 s |
 
 Memory is the open issue. On disks with millions of files, the index takes about 110 bytes per entry (around 510 MB for 4.8 million entries). Shrinking it is the goal of version 0.2. Details: [`docs/es/Verification.md`](docs/es/Verification.md).
