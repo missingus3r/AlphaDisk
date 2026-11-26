@@ -955,10 +955,13 @@ impl Index {
             + self.arena.capacity()
             + self.csr_start.capacity() * 4
             + self.csr_list.capacity() * 4
-            + self.extra.values().map(|v| v.capacity() * 4 + 48).sum::<usize>()
+            + self.extra.capacity() * (size_of::<(EntryId, Vec<EntryId>)>() + 1)
+            + self.extra.values().map(|v| v.capacity() * 4).sum::<usize>()
             + self.rec_first.capacity() * 4
             + self.entry_rec.capacity() * 4
-            + self.rec_more.values().map(|v| v.capacity() * 4 + 48).sum::<usize>()
+            + self.rec_more.capacity() * (size_of::<(u32, Vec<EntryId>)>() + 1)
+            + self.rec_more.values().map(|v| v.capacity() * 4).sum::<usize>()
+            + self.root_name.capacity()
     }
 
     // ---- saved form ----

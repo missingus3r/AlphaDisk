@@ -14,6 +14,8 @@ use alphadisk_lib::index::mft::{decode_runlist, has_raw_fixups, scan_mft, MftMet
 use alphadisk_lib::index::walk::scan_walk;
 use alphadisk_lib::index::{EntryId, Flags, Index, ROOT};
 use alphadisk_lib::model::{Mode, Phase, SortKey, VolumeStatus};
+use alphadisk_lib::query::{parse, Clock};
+use alphadisk_lib::search;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -26,6 +28,8 @@ use std::time::{Duration, Instant};
 
 const MB: f64 = 1024.0 * 1024.0;
 const MIB: u64 = 1 << 20;
+
+const LIVE_QUERIES: [&str; 5] = ["e", "foto", "ext:mp4 tamaño:>100mb", "Microsoft", "system32\\drivers"];
 
 fn need_admin() {
     assert!(
@@ -940,4 +944,28 @@ fn live_open_and_reveal_from_admin_are_not_elevated() {
         unsafe { PostMessageW(*hwnd as _, WM_CLOSE, 0, 0) };
     }
     std::thread::sleep(Duration::from_millis(800));
+}
+
+/// Memory per entry and search speed on the real index. No goal asserts yet (task 12 adds them).
+#[test]
+#[ignore]
+fn live_c_index_bytes_and_search_p95() {
+    need_admin();
+    let idx = scan_c().idx;
+    let heap = idx.heap_bytes();
+    println!("{} entries, index {:.1} MB, {:.1} B per entry", idx.len(), heap as f64 / MB, heap as f64 / idx.len() as f64);
+    let clock = Clock { now: 1_795_629_600, utc_offset_secs: -10_800 };
+    for query in LIVE_QUERIES {
+        let q = parse(query, &clock);
+        let mut hits = search::search(&idx, &q, SortKey::Match, &|| false).expect("warm-up run").len();
+        let mut times: Vec<f64> = Vec::new();
+        for _ in 0..20 {
+            let t = Instant::now();
+            hits = search::search(&idx, &q, SortKey::Match, &|| false).expect("search").len();
+            times.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!("{query:>24}: {hits} hits, min {:.1} ms, median {:.1} ms, p95 {:.1} ms (goal 50 ms)", times[0], times[10], times[18]);
+        assert!(hits > 0, "{query}");
+    }
 }

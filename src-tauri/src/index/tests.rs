@@ -1,6 +1,6 @@
 use super::*;
 use crate::model::Category;
-use crate::testutil::fake_index;
+use crate::testutil::{fake_index, realistic_index};
 
 fn two_files() -> Index {
     fake_index(&[("C:\\a\\x.mp4", 4096, 1), ("C:\\a\\b\\y.png", 8192, 2)])
@@ -209,21 +209,19 @@ fn record_map_tracks_entries_and_links() {
     assert!(w.entries_for_record(0).is_empty());
 }
 
+/// Layout tasks lower this; the final value is 70.0.
+const MAX_B_PER_ENTRY: f64 = 130.0;
+
 #[test]
-#[ignore]
-fn heap_under_150mb_for_1_5m_entries() {
-    let mut idx = Index::new("C:");
-    let mut dir = ROOT;
-    for i in 0..1_500_000u32 {
-        if i % 10 == 0 {
-            dir = idx.add(NewEntry { parent: ROOT, name: &format!("folder_{i:08}"), size: 0, alloc: 0, mtime: 0, flags: Flags(Flags::DIR) });
-        }
-        idx.add(NewEntry { parent: dir, name: &format!("file_{i:08}_ab.dat"), size: 5, alloc: 4096, mtime: 1, flags: Flags(0) });
-    }
-    idx.finalize();
-    let mb = idx.heap_bytes() / (1024 * 1024);
-    println!("heap = {mb} MB");
-    assert!(idx.heap_bytes() < 150 * 1024 * 1024);
+fn heap_bytes_per_entry_realistic() {
+    let idx = realistic_index(300_000);
+    let heap = idx.heap_bytes();
+    let per_entry = heap as f64 / idx.len() as f64;
+    println!("heap {per_entry:.1} B por entrada ({} entradas, {:.1} MB)", idx.len(), heap as f64 / (1024.0 * 1024.0));
+    assert_eq!(idx.len(), 300_000);
+    let dirs = (0..idx.len() as EntryId).filter(|&id| idx.is_dir(id)).count();
+    assert!((49_000..=51_000).contains(&dirs), "{dirs} folders");
+    assert!(per_entry <= MAX_B_PER_ENTRY, "{per_entry:.1} B per entry");
 }
 
 #[test]

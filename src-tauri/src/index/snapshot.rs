@@ -429,36 +429,6 @@ mod tests {
         assert_eq!(startup_plan(Some(&no_journal), Some(&live), Mode::Mft, 42), StartupPlan::LoadThenRescan);
     }
 
-    /// Roughly C:'s shape: `n` entries, one folder in ten (a tree about 7 levels deep), names of ~20 bytes
-    /// (most with capitals, one in eight with an accent), every entry with its MFT record, 1 % of the files
-    /// a second hard link of the file before.
-    fn synthetic(n: usize) -> Index {
-        let stems = ["Microsoft.Windows.", "IMG_", "datos_", "Thumbs", "libcrypto-", "System.Core.", "node-", "Reporte año "];
-        let exts = ["dll", "jpg", "json", "db", "so", "xml", "js", "pdf", "mp4", "png"];
-        let mut idx = Index::new("C:");
-        idx.set_record(ROOT, 5);
-        let folders = n / 10;
-        let mut dirs: Vec<EntryId> = Vec::with_capacity(folders);
-        dirs.push(ROOT);
-        for k in 1..folders {
-            let name = format!("{}{k:x}", stems[k % stems.len()]);
-            let id = idx.add(NewEntry { parent: dirs[k / 8], name: &name, size: 0, alloc: 0, mtime: T, flags: Flags(Flags::DIR) });
-            idx.set_record(id, 16 + id as u64);
-            dirs.push(id);
-        }
-        for i in 0..n - folders {
-            let name = format!("{}{i:x}.{}", stems[i % stems.len()], exts[i % exts.len()]);
-            let size = (i as u64).wrapping_mul(2_654_435_761) % (8 << 20);
-            let link = i % 100 == 99;
-            let flags = Flags(if link { Flags::LINK_SECONDARY } else { 0 });
-            let e = NewEntry { parent: dirs[(i * 7919) % dirs.len()], name: &name, size, alloc: size.div_ceil(4096) * 4096, mtime: T - (i % 1_000_000) as i64, flags };
-            let id = idx.add(e);
-            idx.set_record(id, 16 + id as u64 - link as u64);
-        }
-        idx.finalize();
-        idx
-    }
-
     /// Commit charge of this process now and at its peak, in MB.
     fn commit_mb() -> (f64, f64) {
         use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
@@ -481,7 +451,7 @@ mod tests {
         use std::time::Instant;
         const N: usize = 4_800_000;
         let t = Instant::now();
-        let idx = synthetic(N);
+        let idx = crate::testutil::realistic_index(N);
         let (files, folders_alloc, heap) = (idx.subtree(ROOT).files, idx.subtree(ROOT).alloc, idx.heap_bytes());
         println!("built {} entries ({files} files) in {} ms; index heap {:.1} MB; commit {:?} MB", idx.len(), t.elapsed().as_millis(), heap as f64 / MB, commit_mb());
 
