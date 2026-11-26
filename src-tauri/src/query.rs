@@ -2,9 +2,9 @@
 //!
 //! `parse` never fails: whatever it does not understand becomes a plain term. All text is lowercased
 //! with `to_lowercase` (Unicode) and compared against the index's lowercase names.
+use crate::index::fold::{self, Needle};
 use crate::index::{ext_of_bytes, EntryId, Index, ROOT};
 use crate::model::Category;
-use memchr::memmem::Finder;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Clock {
@@ -44,8 +44,9 @@ pub struct Query {
     /// Exclusive upper bound on mtime.
     pub(crate) before: Option<i64>,
     pub(crate) kind: Kind,
-    name_f: Vec<Finder<'static>>,
-    excl_f: Vec<Finder<'static>>,
+    /// `terms` and `phrases`, and `excludes`, prepared for the in-place scan.
+    name_f: Vec<Needle>,
+    excl_f: Vec<Needle>,
 }
 
 /// `en:` resolved against an index.
@@ -255,8 +256,8 @@ impl Query {
     }
 
     fn compile(&mut self) {
-        self.name_f = self.terms.iter().chain(self.phrases.iter()).map(|t| Finder::new(t.as_bytes()).into_owned()).collect();
-        self.excl_f = self.excludes.iter().map(|t| Finder::new(t.as_bytes()).into_owned()).collect();
+        self.name_f = self.terms.iter().chain(self.phrases.iter()).map(|t| Needle::new(t)).collect();
+        self.excl_f = self.excludes.iter().map(|t| Needle::new(t)).collect();
     }
 
     /// True when some term is excluded (`-foo`).
@@ -369,7 +370,7 @@ pub fn parse(input: &str, clock: &Clock) -> Query {
 
 // ---------------------------------------------------------------- matching
 
-/// Wildcard match over lowercase UTF-8: `*` any run, `?` one char.
+/// Wildcard match of a lowercase pattern over UTF-8 name bytes, ASCII capitals folded: `*` any run, `?` one char.
 fn glob_match(p: &[u8], t: &[u8]) -> bool {
     let char_len = |b: u8| if b < 0x80 { 1 } else if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else { 2 };
     let (mut pi, mut ti) = (0usize, 0usize);
@@ -381,7 +382,7 @@ fn glob_match(p: &[u8], t: &[u8]) -> bool {
         } else if pi < p.len() && p[pi] == b'?' {
             pi += 1;
             ti = (ti + char_len(t[ti])).min(t.len());
-        } else if pi < p.len() && p[pi] == t[ti] {
+        } else if pi < p.len() && p[pi] == t[ti].to_ascii_lowercase() {
             pi += 1;
             ti += 1;
         } else if let Some((sp, st)) = star {
@@ -427,8 +428,9 @@ impl Query {
         self.matches_with(idx, id, &self.resolve(idx), &mut String::new())
     }
 
-    /// `buf`: scratch for the lowercase name (one per thread; no allocation once it has room).
-    pub(crate) fn matches_with(&self, idx: &Index, id: EntryId, under: &[Under], buf: &mut String) -> bool {
+    /// `_buf`: one scratch string per thread for a whole lowercase name. The name filters compare the stored
+    /// bytes in place and never need one.
+    pub(crate) fn matches_with(&self, idx: &Index, id: EntryId, under: &[Under], _buf: &mut String) -> bool {
         if id == ROOT || (id as usize) >= idx.len() || !idx.is_live(id) {
             return false;
         }
@@ -453,20 +455,21 @@ impl Query {
         if !self.cats.is_empty() && !self.cats.contains(&idx.category(id)) {
             return false;
         }
-        // The lowercase name, once and only when a filter reads it.
+        // The name filters read the name's stored bytes in place, ASCII capitals folded on the fly: the lowercase
+        // name is never built.
         if !self.exts.is_empty() || !self.name_f.is_empty() || !self.excl_f.is_empty() || !self.globs.is_empty() {
-            let named = idx.with_lower(id, buf, |low| {
-                if !self.exts.is_empty() {
-                    let e = if idx.is_dir(id) { &[][..] } else { ext_of_bytes(low) };
-                    if !self.exts.iter().any(|x| x.as_bytes() == e) {
-                        return false;
-                    }
+            let (tail, len) = idx.lower_scan(id);
+            let src = &tail[..len];
+            if !self.exts.is_empty() {
+                let e = if idx.is_dir(id) { &[][..] } else { ext_of_bytes(src) };
+                if !self.exts.iter().any(|x| fold::eq_lowered(e, x.as_bytes())) {
+                    return false;
                 }
-                self.name_f.iter().all(|f| f.find(low).is_some())
-                    && !self.excl_f.iter().any(|f| f.find(low).is_some())
-                    && self.globs.iter().all(|g| glob_match(g.as_bytes(), low))
-            });
-            if !named {
+            }
+            if !self.name_f.iter().all(|n| fold::contains(tail, len, n)) || self.excl_f.iter().any(|n| fold::contains(tail, len, n)) {
+                return false;
+            }
+            if !self.globs.iter().all(|g| glob_match(g.as_bytes(), src)) {
                 return false;
             }
         }
@@ -504,21 +507,18 @@ impl Query {
     }
 
     /// Match quality against the name of the first positive term, phrase or glob:
-    /// 0 exact, 1 prefix, 2 contains (also 0 when there is nothing to rank by). `buf`: scratch for the
-    /// lowercase name.
-    pub(crate) fn rank(&self, idx: &Index, id: EntryId, buf: &mut String) -> u8 {
-        let first = self.terms.first().or_else(|| self.phrases.first());
-        match first {
-            None => 0,
-            Some(t) => idx.with_lower(id, buf, |low| {
-                if low == t.as_bytes() {
-                    0
-                } else if low.starts_with(t.as_bytes()) {
-                    1
-                } else {
-                    2
-                }
-            }),
+    /// 0 exact, 1 prefix, 2 contains (also 0 when there is nothing to rank by). Compares in place, like
+    /// `lower_eq` and `lower_starts_with`, reading the name once (it runs for every hit).
+    pub(crate) fn rank(&self, idx: &Index, id: EntryId) -> u8 {
+        let Some(t) = self.terms.first().or_else(|| self.phrases.first()) else { return 0 };
+        let (tail, len) = idx.lower_scan(id);
+        let (low, t) = (&tail[..len], t.as_bytes());
+        if fold::eq_lowered(low, t) {
+            0
+        } else if low.len() >= t.len() && fold::eq_lowered(&low[..t.len()], t) {
+            1
+        } else {
+            2
         }
     }
 }
@@ -535,6 +535,119 @@ mod tests {
 
     fn p(s: &str) -> Query {
         parse(s, &clock())
+    }
+
+    /// The matcher over whole lowercase names (`name_lower`, as stored before 0.2): the oracle for the in-place one.
+    fn oracle(q: &Query, idx: &Index, id: EntryId) -> bool {
+        if id == ROOT || !idx.is_live(id) {
+            return false;
+        }
+        match q.kind {
+            Kind::Files if idx.is_dir(id) => return false,
+            Kind::Folders if !idx.is_dir(id) => return false,
+            _ => {}
+        }
+        let size = entry_size(idx, id);
+        if q.min_size.is_some_and(|m| size < m) || q.max_size.is_some_and(|m| size > m) {
+            return false;
+        }
+        let m = idx.mtime(id);
+        if q.after.is_some_and(|a| m < a) || q.before.is_some_and(|b| m >= b) {
+            return false;
+        }
+        if !q.cats.is_empty() && !q.cats.contains(&idx.category(id)) {
+            return false;
+        }
+        let low = idx.name_lower(id).into_owned();
+        if !q.exts.is_empty() {
+            let e = if idx.is_dir(id) { "" } else { crate::index::ext_of(&low) };
+            if !q.exts.iter().any(|x| x == e) {
+                return false;
+            }
+        }
+        if !q.terms.iter().chain(&q.phrases).all(|t| low.contains(t.as_str())) || q.excludes.iter().any(|t| low.contains(t.as_str())) {
+            return false;
+        }
+        if !q.globs.iter().all(|g| glob_match(g.as_bytes(), low.as_bytes())) {
+            return false;
+        }
+        for u in q.under.iter() {
+            let ok = if u.contains(':') || u.starts_with('\\') {
+                idx.find_path(u).is_some_and(|d| d != id && idx.is_ancestor(d, id))
+            } else {
+                let mut cur = idx.parent(id);
+                loop {
+                    if idx.name_lower(cur) == u.as_str() {
+                        break true;
+                    }
+                    if cur == ROOT {
+                        break false;
+                    }
+                    cur = idx.parent(cur);
+                }
+            };
+            if !ok {
+                return false;
+            }
+        }
+        let path = idx.path(id).to_lowercase();
+        q.path_terms.iter().all(|t| path.contains(t.as_str()))
+    }
+
+    fn oracle_rank(q: &Query, idx: &Index, id: EntryId) -> u8 {
+        let low = idx.name_lower(id);
+        match q.terms.first().or_else(|| q.phrases.first()) {
+            None => 0,
+            Some(t) if low == t.as_str() => 0,
+            Some(t) if low.starts_with(t.as_str()) => 1,
+            Some(_) => 2,
+        }
+    }
+
+    #[test]
+    fn matcher_matches_the_lowercase_oracle() {
+        let big = crate::testutil::realistic_index(30_000);
+        let long = format!("C:\\s\\Un Nombre Bastante Largo, De Más De Sesenta Y Cuatro Bytes: {} README.TXT", "x".repeat(40));
+        let small = fake_index(&[
+            ("C:\\s\\readme.txt", 1, 0),
+            ("C:\\s\\README.TXT", 1, 0),
+            ("C:\\s\\Año.txt", 1, 0),
+            ("C:\\s\\ÑANDÚ.txt", 1, 0),
+            ("C:\\s\\ÁRBOL.txt", 1, 0),
+            ("C:\\s\\İstanbul.txt", 1, 0),
+            ("C:\\s\\ẞ.txt", 1, 0),
+            ("C:\\s\\Un Nombre De Treinta Y Tres Bytes.TXT", 1, 0),
+            (long.as_str(), 1, 0),
+            ("C:\\Program Files\\Reporte AÑO\\Datos.JSON", 1, 0),
+        ]);
+        let mut queries: Vec<&str> = crate::testutil::SYNTH_QUERIES.to_vec();
+        let required = queries.len() + 3;
+        queries.extend(["ÑANDÚ", "año", "md"]);
+        queries.extend([
+            "-microsoft e", "\"reporte año\"", "*.JPG", "img_*", "ext:JPG;png", "e en:program8", "datos -JSON", "readme",
+            "i̇stanbul", "ẞ", "txt", "ext:TXT", "-readme txt", "*año*", "bytes", "readme.txt", "en:\"c:\\program files\" json",
+            "carpeta: reporte", "archivo: e",
+        ]);
+        let mut found = vec![0usize; queries.len()];
+        for idx in [&big, &small] {
+            for (k, query) in queries.iter().enumerate() {
+                let q = p(query);
+                let under = q.resolve(idx);
+                let mut buf = String::new();
+                for id in 0..idx.len() as EntryId {
+                    let want = oracle(&q, idx, id);
+                    assert_eq!(q.matches_with(idx, id, &under, &mut buf), want, "{query:?} on {:?}", idx.name(id));
+                    if want {
+                        found[k] += 1;
+                        assert_eq!(q.rank(idx, id), oracle_rank(&q, idx, id), "rank of {:?} for {query:?}", idx.name(id));
+                    }
+                }
+            }
+        }
+        for (query, n) in queries.iter().zip(&found).take(required) {
+            assert!(*n > 0, "{query:?} found nothing: the comparison would be empty");
+        }
+        assert!(found.iter().filter(|&&n| n > 0).count() >= queries.len() - 2, "{found:?}");
     }
 
     #[test]

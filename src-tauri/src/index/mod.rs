@@ -243,12 +243,6 @@ fn append_name(arena: &mut String, name: &str, live: bool) -> NameAt {
     }
 }
 
-/// `a` (ASCII-lowercased when `fold`) equals `b`, byte by byte.
-#[inline]
-fn eq_folded(a: &[u8], b: &[u8], fold: bool) -> bool {
-    a.len() == b.len() && if fold { a.iter().zip(b).all(|(x, y)| x.to_ascii_lowercase() == *y) } else { a == b }
-}
-
 // ---- snapshot encoding (`write_to` / `read_from`) ----
 
 /// Bytes moved per write or read call while encoding or decoding a column.
@@ -381,22 +375,25 @@ impl Index {
         self.cat[i] = (self.cat[i] & NAME_BITS) | c as u8;
     }
 
-    /// Byte range of the source of the lowercase name, and whether it still needs ASCII lowercasing.
+    /// Byte range of the source of the lowercase name, and whether it still needs ASCII lowercasing. The states
+    /// are mixed from one entry to the next, so this takes no branch on them but the rare `NAME_COPY_LEN` one
+    /// (a `match` here cost search loops a mispredicted jump per name).
     #[inline]
     fn lower_range(&self, id: EntryId) -> (usize, usize, bool) {
         let i = id as usize;
         let off = self.name_off[i] as usize;
         let len = self.name_len[i] as usize;
-        match self.cat[i] & NAME_BITS {
-            NAME_SAME => (off, off + len, false),
-            NAME_FOLD => (off, off + len, true),
-            NAME_COPY => (off + len, off + 2 * len, false),
-            _ => {
-                let low = self.low_len.get(&id).copied();
-                debug_assert!(low.is_some(), "no lowercase length for {id}");
-                (off + len, off + len + low.unwrap_or(0) as usize, false)
-            }
-        }
+        let state = self.cat[i] & NAME_BITS;
+        // Both copy states have the copy right after the name.
+        let start = off + if state & NAME_COPY != 0 { len } else { 0 };
+        let low = if state == NAME_COPY_LEN {
+            let l = self.low_len.get(&id).copied();
+            debug_assert!(l.is_some(), "no lowercase length for {id}");
+            l.unwrap_or(0) as usize
+        } else {
+            len
+        };
+        (start, start + low, state == NAME_FOLD)
     }
 
     /// Bytes of the lowercase copy stored after the name (0 when there is none).
@@ -1001,49 +998,34 @@ impl Index {
         buf.make_ascii_lowercase();
         buf
     }
-    /// Calls `f` with the bytes of the lowercase name, for scans (the search loop): the stored bytes, or a name
-    /// lowercased on the fly in a block on the stack (up to 64 bytes) or in `buf` (longer ones, through
-    /// `lower_into`). The block is copied and lowercased whole, with no `memcpy` call and a fixed-length loop:
-    /// a substring scan over 1.5 M synthetic names took ~12 ns per name this way and ~19 ns through `lower_into`
-    /// (~10 ns over a stored copy).
+    /// For in-place scans (`fold::contains`): the bytes from the source of the lowercase name to the end of the
+    /// arena, and the source's length. The lowercase name is `[..len]` with ASCII capitals lowercased; the bytes
+    /// after it may be read by a scan, never matched.
     #[inline]
-    pub(crate) fn with_lower<R>(&self, id: EntryId, buf: &mut String, f: impl FnOnce(&[u8]) -> R) -> R {
-        let (s, e, fold) = self.lower_range(id);
-        let a = self.arena.as_bytes();
-        if !fold {
-            return f(&a[s..e]);
-        }
-        let len = e - s;
-        if len <= 32 && s + 32 <= a.len() {
-            let mut block = [0u8; 32];
-            block.copy_from_slice(&a[s..s + 32]);
-            block.make_ascii_lowercase();
-            return f(&block[..len]);
-        }
-        if len <= 64 && s + 64 <= a.len() {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&a[s..s + 64]);
-            block.make_ascii_lowercase();
-            return f(&block[..len]);
-        }
-        f(self.lower_into(id, buf).as_bytes())
+    pub(crate) fn lower_scan(&self, id: EntryId) -> (&[u8], usize) {
+        let (s, e, _) = self.lower_range(id);
+        (&self.arena.as_bytes()[s..], e - s)
     }
+    // The comparisons below lowercase every source byte, whatever the state: exact for all of them (see `CAT_BITS`),
+    // and with no branch on the state.
     /// The lowercase name is `low` (already lowercase); never allocates.
+    #[inline]
     pub fn lower_eq(&self, id: EntryId, low: &str) -> bool {
-        let (src, fold) = self.lower_src(id);
-        eq_folded(src, low.as_bytes(), fold)
+        fold::eq_lowered(self.lower_src(id).0, low.as_bytes())
     }
     /// The lowercase name starts with `low` (already lowercase); never allocates.
+    #[inline]
     pub fn lower_starts_with(&self, id: EntryId, low: &str) -> bool {
-        let (src, fold) = self.lower_src(id);
+        let src = self.lower_src(id).0;
         let low = low.as_bytes();
-        src.len() >= low.len() && eq_folded(&src[..low.len()], low, fold)
+        src.len() >= low.len() && fold::eq_lowered(&src[..low.len()], low)
     }
     /// The lowercase name ends with `low` (already lowercase); never allocates.
+    #[inline]
     pub fn lower_ends_with(&self, id: EntryId, low: &str) -> bool {
-        let (src, fold) = self.lower_src(id);
+        let src = self.lower_src(id).0;
         let low = low.as_bytes();
-        src.len() >= low.len() && eq_folded(&src[src.len() - low.len()..], low, fold)
+        src.len() >= low.len() && fold::eq_lowered(&src[src.len() - low.len()..], low)
     }
     /// == self.name_lower(a).cmp(&other.name_lower(b)), without allocating.
     pub fn cmp_lower(&self, a: EntryId, other: &Index, b: EntryId) -> Ordering {
@@ -1433,6 +1415,7 @@ pub(crate) fn ext_of(low: &str) -> &str {
     }
 }
 
+pub(crate) mod fold;
 pub mod mft;
 pub mod reconcile;
 pub mod snapshot;

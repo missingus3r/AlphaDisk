@@ -1,9 +1,9 @@
 //! Parallel scan of the in-memory index.
 //!
-//! Entries are scanned in blocks of 64 k ids on the rayon pool (cheap column filters first, then
-//! `memchr::memmem` over the lowercase name bytes, lowercased on the fly where the index keeps no copy, with
-//! one scratch buffer per block). Each hit carries a precomputed numeric sort key so the final
-//! `par_sort_unstable_by` rarely touches the index again; ties compare lowercase names in place (`cmp_lower`).
+//! Entries are scanned in blocks of 64 k ids on the rayon pool (cheap column filters first, then a substring
+//! scan of the stored name bytes with ASCII capitals folded on the fly, `index::fold`; one scratch string per
+//! block). Each hit carries a precomputed numeric sort key so the final `par_sort_unstable_by` rarely touches
+//! the index again; ties compare lowercase names in place (`cmp_lower`).
 use crate::index::{EntryId, Index};
 use crate::model::SortKey;
 use crate::query::Query;
@@ -41,7 +41,7 @@ pub fn search(idx: &Index, q: &Query, sort: SortKey, cancel: &(dyn Fn() -> bool 
             let mut buf = String::new();
             for id in lo as u32..hi as u32 {
                 if q.matches_with(idx, id, &under, &mut buf) {
-                    out.push((sort_key(idx, q, sort, id, &mut buf), id));
+                    out.push((sort_key(idx, q, sort, id), id));
                 }
             }
             Some(out)
@@ -73,10 +73,10 @@ fn alloc_of(idx: &Index, id: EntryId) -> u64 {
     }
 }
 
-/// Ascending key; 0 for sorts that compare names or paths instead. `buf`: scratch for the lowercase name.
-pub(crate) fn sort_key(idx: &Index, q: &Query, sort: SortKey, id: EntryId, buf: &mut String) -> u64 {
+/// Ascending key; 0 for sorts that compare names or paths instead.
+pub(crate) fn sort_key(idx: &Index, q: &Query, sort: SortKey, id: EntryId) -> u64 {
     match sort {
-        SortKey::Match => ((q.rank(idx, id, buf) as u64) << 62) | desc(alloc_of(idx, id)),
+        SortKey::Match => ((q.rank(idx, id) as u64) << 62) | desc(alloc_of(idx, id)),
         SortKey::Size => desc(alloc_of(idx, id)),
         // Newest first: flip the sign bit to order i64 as u64, then invert.
         SortKey::Date => !((idx.mtime(id) as u64) ^ (1 << 63)),
@@ -100,11 +100,10 @@ pub(crate) fn merge(per: &[(u32, &Index, Vec<EntryId>)], q: &Query, sort: SortKe
     if let [(pos, _, ids)] = per {
         return Some(ids.iter().map(|&id| (*pos, id)).collect());
     }
-    let mut buf = String::new();
-    let mut head = |v: usize, at: usize| -> Option<Head> {
+    let head = |v: usize, at: usize| -> Option<Head> {
         let (_, idx, ids) = &per[v];
         let &id = ids.get(at)?;
-        Some(if sort == SortKey::Path { Head { at, key: 0, path: idx.path(id).to_lowercase() } } else { Head { at, key: sort_key(idx, q, sort, id, &mut buf), path: String::new() } })
+        Some(if sort == SortKey::Path { Head { at, key: 0, path: idx.path(id).to_lowercase() } } else { Head { at, key: sort_key(idx, q, sort, id), path: String::new() } })
     };
     // Whether volume `a`'s head goes before volume `b`'s (ties keep the lower slot, which comes first).
     let before = |a: usize, ha: &Head, b: usize, hb: &Head| -> bool {
