@@ -69,6 +69,8 @@ impl DirRank {
 }
 /// No entry / no record in the MFT record map.
 const NO_LINK: u32 = u32::MAX;
+/// Marks a `size` slot whose real value is in `Index::big`.
+const BIG: u32 = u32::MAX;
 const MAX_DEPTH: usize = 4096;
 
 // `cat`: bits 0-3 the category, bits 4-5 the state of the name's lowercase form. Whatever the state, the
@@ -174,7 +176,10 @@ pub struct ScanProgress {
 pub struct Index {
     root_name: String,
     parent: Vec<u32>,
-    size: Vec<u64>,
+    /// Size in bytes, or `BIG` when it does not fit: the real size is then in `big`.
+    size: Vec<u32>,
+    /// Real sizes of the files of `u32::MAX` bytes or more (a dead entry may keep its line).
+    big: HashMap<EntryId, u64>,
     /// Allocated size in units of `unit` bytes (saturated at `u32::MAX`).
     alloc: Vec<u32>,
     /// Unix seconds, clamped to `0..=u32::MAX`.
@@ -372,6 +377,7 @@ impl Index {
             root_name: root_name.trim_end_matches(['\\', '/']).to_string(),
             parent: vec![],
             size: vec![],
+            big: HashMap::new(),
             alloc: vec![],
             mtime: vec![],
             flags: vec![],
@@ -408,6 +414,33 @@ impl Index {
     /// True once `finalize` (or a load) built the CSR; later changes are live and grow the columns gradually.
     fn finalized(&self) -> bool {
         self.csr_dirs > 0
+    }
+
+    fn size_at(&self, i: usize) -> u64 {
+        match self.size[i] {
+            BIG => self.big.get(&(i as EntryId)).copied().unwrap_or(0),
+            s => s as u64,
+        }
+    }
+
+    /// Stores the size of entry `id` (already in the column), keeping `big` in step.
+    fn set_size(&mut self, id: EntryId, size: u64) {
+        match u32::try_from(size) {
+            Ok(v) if v != BIG => {
+                self.size[id as usize] = v;
+                self.big.remove(&id);
+            }
+            _ => {
+                self.size[id as usize] = BIG;
+                self.big.insert(id, size);
+            }
+        }
+    }
+
+    /// Appends the size of the entry just pushed (`id` is its slot).
+    fn push_size(&mut self, id: EntryId, size: u64) {
+        self.size.push(0);
+        self.set_size(id, size);
     }
 
     fn alloc_at(&self, i: usize) -> u64 {
@@ -488,7 +521,7 @@ impl Index {
         }
         let at = append_name(&mut self.arena, name, live);
         self.parent.push(parent);
-        self.size.push(size);
+        self.push_size(id, size);
         self.alloc.push(self.to_units(alloc));
         self.mtime.push(clamp_mtime(mtime));
         self.flags.push(flags.0);
@@ -586,7 +619,7 @@ impl Index {
                 continue;
             }
             if let Some(po) = self.dir_ord(self.parent[i]) {
-                let t = Totals::of_file(self.size[i], self.alloc[i], self.unit, self.cat_at(i));
+                let t = Totals::of_file(self.size_at(i), self.alloc[i], self.unit, self.cat_at(i));
                 self.totals[po as usize].add(&t);
             }
         }
@@ -616,6 +649,7 @@ impl Index {
     fn shrink(&mut self) {
         self.parent.shrink_to_fit();
         self.size.shrink_to_fit();
+        self.big.shrink_to_fit();
         self.alloc.shrink_to_fit();
         self.mtime.shrink_to_fit();
         self.flags.shrink_to_fit();
@@ -711,7 +745,7 @@ impl Index {
         let parent = self.parent[i];
         if self.dir_ord(i as u32).is_none() {
             if !self.flags(id).has(Flags::LINK_SECONDARY) {
-                let t = Totals::of_file(self.size[i], self.alloc[i], self.unit, self.cat_at(i));
+                let t = Totals::of_file(self.size_at(i), self.alloc[i], self.unit, self.cat_at(i));
                 self.apply_up(parent, &t, false);
             }
             self.flags[i] |= Flags::DELETED;
@@ -738,11 +772,11 @@ impl Index {
         if self.dir_ord(i as u32).is_none() && !self.flags(id).has(Flags::LINK_SECONDARY) {
             let c = self.cat_at(i);
             let parent = self.parent[i];
-            self.apply_up(parent, &Totals::of_file(self.size[i], self.alloc[i], self.unit, c), false);
+            self.apply_up(parent, &Totals::of_file(self.size_at(i), self.alloc[i], self.unit, c), false);
             self.apply_up(parent, &Totals::of_file(size, self.to_units(alloc), self.unit, c), true);
         }
         if self.dir_ord(i as u32).is_none() {
-            self.size[i] = size;
+            self.set_size(id, size);
             self.alloc[i] = self.to_units(alloc);
         }
         self.mtime[i] = clamp_mtime(mtime);
@@ -765,7 +799,7 @@ impl Index {
         let moved_totals = if is_dir {
             Some(self.totals[self.dir_ord(i as u32).unwrap() as usize].clone())
         } else if counted {
-            Some(Totals::of_file(self.size[i], self.alloc[i], self.unit, self.cat_at(i)))
+            Some(Totals::of_file(self.size_at(i), self.alloc[i], self.unit, self.cat_at(i)))
         } else {
             None
         };
@@ -802,7 +836,7 @@ impl Index {
             let c = self.file_category(id, dl, &mut buf);
             self.set_cat(i, c);
             if counted {
-                self.apply_up(new_parent, &Totals::of_file(self.size[i], self.alloc[i], self.unit, c), true);
+                self.apply_up(new_parent, &Totals::of_file(self.size_at(i), self.alloc[i], self.unit, c), true);
             }
         }
         self.change += 1;
@@ -841,7 +875,7 @@ impl Index {
             for c in self.children(d) {
                 let ci = c as usize;
                 if self.dir_ord(ci as u32).is_none() && !Flags(self.flags[ci]).has(Flags::LINK_SECONDARY) {
-                    t.add(&Totals::of_file(self.size[ci], self.alloc[ci], self.unit, self.cat_at(ci)));
+                    t.add(&Totals::of_file(self.size_at(ci), self.alloc[ci], self.unit, self.cat_at(ci)));
                 }
             }
             let o = self.dir_ord(d).unwrap() as usize;
@@ -868,7 +902,7 @@ impl Index {
             return;
         }
         let i = id as usize;
-        let t = Totals::of_file(self.size[i], self.alloc[i], self.unit, self.cat_at(i));
+        let t = Totals::of_file(self.size_at(i), self.alloc[i], self.unit, self.cat_at(i));
         self.apply_up(self.parent[i], &t, !secondary);
         if secondary {
             self.flags[i] |= Flags::LINK_SECONDARY;
@@ -992,7 +1026,8 @@ impl Index {
     /// Adds bytes to an entry added by `add` (extension records carry part of a file's streams).
     fn add_size_bulk(&mut self, id: EntryId, size: u64, alloc: u64) {
         let i = id as usize;
-        self.size[i] = self.size[i].saturating_add(size);
+        let sum = self.size_at(i).saturating_add(size);
+        self.set_size(id, sum);
         self.alloc[i] = self.alloc[i].saturating_add(self.to_units(alloc));
     }
 
@@ -1094,7 +1129,7 @@ impl Index {
         self.parent[id as usize]
     }
     pub fn size(&self, id: EntryId) -> u64 {
-        self.size[id as usize]
+        self.size_at(id as usize)
     }
     pub fn alloc(&self, id: EntryId) -> u64 {
         self.alloc_at(id as usize)
@@ -1215,7 +1250,8 @@ impl Index {
     pub fn heap_bytes(&self) -> usize {
         use std::mem::size_of;
         self.parent.capacity() * 4
-            + self.size.capacity() * 8
+            + self.size.capacity() * 4
+            + self.big.capacity() * (size_of::<(EntryId, u64)>() + 1)
             + self.alloc.capacity() * 4
             + self.mtime.capacity() * 4
             + self.flags.capacity()
@@ -1274,7 +1310,7 @@ impl Index {
         let mut buf = Vec::with_capacity(IO_CHUNK + 16);
         // A live entry under a removed folder cannot happen (removals take the subtree); it would go under the root.
         put_col(w, &mut buf, live().map(|i| match map[self.parent[i] as usize] { NO_LINK => ROOT, p => p }.to_le_bytes()))?;
-        put_col(w, &mut buf, live().map(|i| self.size[i].to_le_bytes()))?;
+        put_col(w, &mut buf, live().map(|i| self.size_at(i).to_le_bytes()))?;
         put_col(w, &mut buf, live().map(|i| self.alloc[i].to_le_bytes()))?;
         put_col(w, &mut buf, live().map(|i| self.mtime[i].to_le_bytes()))?;
         put_col(w, &mut buf, live().map(|i| [self.flags[i] & !Flags::DELETED]))?;
@@ -1329,7 +1365,21 @@ impl Index {
         if parent.first() != Some(&ROOT) || parent.iter().any(|&p| p as usize >= n) {
             return Err(bad_data("parent out of range"));
         }
-        let size = get_col(r, n, u64::from_le_bytes)?;
+        let big = std::cell::RefCell::new(HashMap::new());
+        let at = std::cell::Cell::new(0u32);
+        let size = get_col(r, n, |b: [u8; 8]| {
+            let s = u64::from_le_bytes(b);
+            let id = at.get();
+            at.set(id.wrapping_add(1));
+            match u32::try_from(s) {
+                Ok(v) if v != BIG => v,
+                _ => {
+                    big.borrow_mut().insert(id, s);
+                    BIG
+                }
+            }
+        })?;
+        let big = big.into_inner();
         let alloc = get_col(r, n, u32::from_le_bytes)?;
         let mtime = get_col(r, n, u32::from_le_bytes)?;
         let flags = get_col(r, n, |b: [u8; 1]| b[0] & !Flags::DELETED)?;
@@ -1387,6 +1437,7 @@ impl Index {
             root_name,
             parent,
             size,
+            big,
             alloc,
             mtime,
             flags,

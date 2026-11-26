@@ -356,7 +356,7 @@ fn mtime_out_of_range_saturates() {
 }
 
 /// Layout tasks lower this; the final value is 70.0.
-const MAX_B_PER_ENTRY: f64 = 72.4;
+const MAX_B_PER_ENTRY: f64 = 70.0;
 
 #[test]
 fn heap_bytes_per_entry_realistic() {
@@ -513,4 +513,56 @@ fn folder_ordinals_follow_ids_after_live_inserts() {
     assert_eq!(idx.subtree(ROOT).size, 2 * 4096);
     assert_eq!(idx.subtree(dirs[0]).size, 4096);
     assert_eq!(idx.subtree(dirs[2]).size, 4096);
+}
+
+#[test]
+fn big_files_keep_their_size() {
+    let sizes = [0u64, u32::MAX as u64 - 1, u32::MAX as u64, 5 << 30, 1 << 40];
+    let mut idx = Index::new("C:");
+    let ids: Vec<EntryId> = sizes
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| idx.add(NewEntry { parent: ROOT, name: &format!("f{i}"), size: s, alloc: 0, mtime: 0, flags: Flags(0) }))
+        .collect();
+    // A file that grows past 4 GiB while the volume is read (extension records).
+    let grown = idx.add(NewEntry { parent: ROOT, name: "grown", size: 3 << 30, alloc: 0, mtime: 0, flags: Flags(0) });
+    idx.add_size_bulk(grown, 3 << 30, 0);
+    assert_eq!(idx.size(grown), 6 << 30);
+    idx.finalize();
+    let total: u64 = sizes.iter().sum::<u64>() + (6 << 30);
+    for (&id, &s) in ids.iter().zip(&sizes) {
+        assert_eq!(idx.size(id), s);
+    }
+    assert_eq!(idx.subtree(ROOT).size, total);
+    // Only the sizes that do not fit below the marker are in the map.
+    assert_eq!(idx.big.len(), 4);
+
+    // Saved and loaded: exact.
+    let mut bytes = Vec::new();
+    idx.write_to(&mut bytes).unwrap();
+    let back = Index::read_from(&mut bytes.as_slice()).unwrap();
+    for (&id, &s) in ids.iter().zip(&sizes) {
+        assert_eq!(back.size(id), s);
+    }
+    assert_eq!(back.size(grown), 6 << 30);
+    assert_eq!(back.subtree(ROOT).size, total);
+    assert_eq!(back.big.len(), 4);
+
+    // Shrinking the 5 GiB file drops it from the map; growing it again puts it back.
+    idx.update_size(ids[3], 10, 0, 0);
+    assert_eq!(idx.size(ids[3]), 10);
+    assert_eq!(idx.big.len(), 3);
+    assert_eq!(idx.subtree(ROOT).size, total - (5 << 30) + 10);
+    idx.update_size(ids[3], 6 << 30, 0, 0);
+    assert_eq!(idx.size(ids[3]), 6 << 30);
+    assert_eq!(idx.big.len(), 4);
+    assert_eq!(idx.subtree(ROOT).size, total + (1 << 30));
+
+    // Removing a big file leaves the totals right and the map clean.
+    idx.remove(ids[4]);
+    assert_eq!(idx.subtree(ROOT).size, total + (1 << 30) - (1 << 40));
+    // (the dead entry may keep its line in the map; the saved form drops it)
+    let mut bytes = Vec::new();
+    idx.write_to(&mut bytes).unwrap();
+    assert_eq!(Index::read_from(&mut bytes.as_slice()).unwrap().big.len(), 3);
 }
