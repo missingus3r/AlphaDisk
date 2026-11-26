@@ -1,3 +1,5 @@
+//! (Windows only: the whole file is skipped on other systems.)
+#![cfg(windows)]
 //! Live tests on the real C: (admin; ignored by default). The volume is only read, through a
 //! `GENERIC_READ` handle (raw reads, and the read-only USN journal and file record queries). The only
 //! thing written is a fresh folder under %TEMP% per test that needs files, deleted at the end even when

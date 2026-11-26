@@ -18,6 +18,9 @@ pub struct UninstallEntry {
     pub system_component: bool,
     /// Has a `ParentKeyName`: it is an update of another entry.
     pub has_parent: bool,
+    /// Linux: the declared size is the true one and the folder's is not (a flatpak's files are hard links into
+    /// a shared store, a snap's folder is a mounted image).
+    pub sized_by_estimate: bool,
 }
 
 /// A program of the list.
@@ -34,11 +37,27 @@ pub struct AppRow {
 }
 
 /// `C:\Foo\` and `c:\foo` are the same place.
+#[cfg(windows)]
 fn norm(path: &str) -> String {
     path.trim().trim_matches('"').replace('/', "\\").trim_end_matches('\\').to_lowercase()
 }
 
+/// Unix paths keep their case; only the trailing `/` goes.
+#[cfg(not(windows))]
+fn norm(path: &str) -> String {
+    let p = path.trim().trim_matches('"');
+    let t = p.trim_end_matches('/');
+    if t.is_empty() { "/".into() } else { t.into() }
+}
+
 /// Folders that many programs share: their size says nothing about one of them.
+#[cfg(not(windows))]
+fn is_shared(path: &str) -> bool {
+    matches!(norm(path).as_str(), "/" | "/usr" | "/usr/bin" | "/usr/lib" | "/usr/share" | "/opt" | "/snap" | "/usr/local" | "/usr/local/bin")
+}
+
+/// Folders that many programs share: their size says nothing about one of them.
+#[cfg(windows)]
 fn is_shared(path: &str) -> bool {
     let p = norm(path);
     let b = p.as_bytes();
@@ -63,7 +82,7 @@ pub fn app_rows_with(entries: Vec<UninstallEntry>, size_of: &dyn Fn(&str) -> Opt
             continue;
         }
         let location = e.location.as_deref().map(|l| l.trim().trim_matches('"').to_string()).filter(|l| !l.is_empty());
-        let indexed = location.as_deref().filter(|l| !is_shared(l)).and_then(size_of).filter(|&b| b > 0);
+        let indexed = location.as_deref().filter(|l| !e.sized_by_estimate && !is_shared(l)).and_then(size_of).filter(|&b| b > 0);
         let (bytes, from_index) = match indexed {
             Some(b) => (b, true),
             None => (e.estimated_kb.unwrap_or(0).saturating_mul(1024), false),
@@ -133,23 +152,42 @@ pub fn read_uninstall_entries() -> Vec<UninstallEntry> {
                 install_date: text("InstallDate").and_then(|d| iso_date(&d)),
                 system_component: dword("SystemComponent") == Some(1),
                 has_parent: k.get_value::<String, _>("ParentKeyName").is_ok(),
+                sized_by_estimate: false,
             });
         }
     }
     out
 }
 
+// Linux: apt packages with a menu entry, snaps and flatpaks (`apps_linux.rs`).
 #[cfg(not(windows))]
-pub fn read_uninstall_entries() -> Vec<UninstallEntry> {
-    Vec::new()
+#[path = "apps_linux.rs"]
+mod linux;
+#[cfg(not(windows))]
+pub use linux::read_uninstall_entries;
+
+/// The indexed volume a program's folder is on: the drive of `C:\...` on Windows, the longest mount point that
+/// holds it on Linux.
+pub fn volume_for(location: &str, letters: &[String]) -> Option<String> {
+    let loc = location.trim_start_matches('"');
+    if cfg!(windows) {
+        let l = loc.get(..2).filter(|l| l.as_bytes()[1] == b':')?;
+        return letters.iter().find(|x| x.eq_ignore_ascii_case(l)).cloned().or_else(|| Some(l.to_string()));
+    }
+    letters
+        .iter()
+        .filter(|m| m.as_str() == "/" || loc == m.as_str() || loc.strip_prefix(m.as_str()).is_some_and(|r| r.starts_with('/')))
+        .max_by_key(|m| m.len())
+        .cloned()
 }
 
 /// `20250131` -> `2025-01-31`; anything else is dropped.
+#[cfg(windows)]
 fn iso_date(d: &str) -> Option<String> {
     (d.len() == 8 && d.bytes().all(|b| b.is_ascii_digit())).then(|| format!("{}-{}-{}", &d[..4], &d[4..6], &d[6..]))
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use crate::testutil::fake_index;

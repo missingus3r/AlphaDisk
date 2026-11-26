@@ -1,8 +1,9 @@
-// What the file lists do with files: show them in Explorer (↵), open them (Ctrl+↵), mark them (space) and
+// What the file lists do with files: show them in Explorer or Files (↵), open them (Ctrl+↵), mark them (space) and
 // send them to the Recycle Bin (Supr). The backend opens and shows without admin rights and only ever
 // recycles; this module asks first and tells what happened.
 import * as api from "./api";
 import { formatCount, formatSize } from "./format";
+import { isWindows, joinPath, pathKey, sep } from "./platform";
 import { t } from "./i18n";
 import type { EntryRow, RecycleReport, TabId } from "./model";
 import { currentRow, marks, moveSelection, toggleMark, unmark, type Item } from "./store";
@@ -12,15 +13,16 @@ import { toast } from "./widgets/toast";
 /** How many items the confirmation names; the rest are counted. */
 const NAMED = 5;
 
-/** Full path of a row (`C:\` for a drive's root row). */
+/** Full path of a row (`C:\` for a drive's root row, `/` or `/home` for a Unix volume's). */
 export function rowPath(r: Pick<EntryRow, "dir" | "name">): string {
-  return r.dir ? `${r.dir}\\${r.name}` : `${r.name}\\`;
+  if (r.dir) return joinPath(r.dir, r.name);
+  return isWindows() ? `${r.name}\\` : r.name;
 }
 
 export const itemOf = (r: EntryRow): Item => ({ key: r.key, path: rowPath(r), name: r.name, alloc: r.alloc, volume: r.volume, cloud: r.cloud });
 
-/** A path as Windows compares it: no case, no trailing separator. */
-const fold = (p: string) => p.replace(/[\\/]+$/, "").toUpperCase();
+/** A path as the system compares it (Windows: no case, no trailing separator). */
+const fold = pathKey;
 
 /** Leaves out repeated paths and what is inside another item (the folder takes it along). */
 export function dropNested(items: Item[]): Item[] {
@@ -30,7 +32,10 @@ export function dropNested(items: Item[]): Item[] {
   return items.filter((_, i) => {
     const k = keys[i];
     if (seen.has(k)) return false;
-    for (let cut = k.lastIndexOf("\\"); cut >= 2; cut = k.lastIndexOf("\\", cut - 1)) if (all.has(k.slice(0, cut))) return false;
+    // Every folder above it: from `C:\a\b` up to `C:\a` (Windows), from `/a/b` up to `/a` (Unix).
+    const s = sep();
+    const min = isWindows() ? 2 : 1;
+    for (let cut = k.lastIndexOf(s); cut >= min; cut = k.lastIndexOf(s, cut - 1)) if (all.has(k.slice(0, cut))) return false;
     seen.add(k);
     return true;
   });
@@ -48,7 +53,8 @@ export async function reveal(item: Item): Promise<void> {
   try {
     await api.revealPath(item.path);
   } catch (e) {
-    toast(t("No se pudo mostrar «{name}» en el Explorador. {why}", { name: item.name, why: reason(e) }), { kind: "error" });
+    const text = isWindows() ? t("No se pudo mostrar «{name}» en el Explorador. {why}", { name: item.name, why: reason(e) }) : t("No se pudo mostrar «{name}» en Archivos. {why}", { name: item.name, why: reason(e) });
+    toast(text, { kind: "error" });
   }
 }
 

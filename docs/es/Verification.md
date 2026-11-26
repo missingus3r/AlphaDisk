@@ -274,3 +274,29 @@ Más detalle:
 
 No verificado a mano: cancelar el aviso de admin al abrir (debería seguir en modo lento con «Abrir como admin»); el
 modo lento sí se vio, abierto sin admin.
+
+## Linux (26/11/2026)
+
+Notebook con Ubuntu 26.04 (GNOME, Wayland), NVMe de 512 GB, `/` en ext4 sobre LVM con 316 k archivos y 43 k carpetas.
+Build release, sin root. Test vivo `live_linux` (`cargo test --release --test live_linux -- --ignored --nocapture`).
+
+| Meta del diseño | Medido en Linux | ¿Cumple? |
+|---|---|---|
+| Índice completo < 15 s | 0,56 s para `/` (316.630 archivos, 105,7 GB); en el build de desarrollo, 1,3 s | Sí |
+| Al reabrir, datos en < 2 s | 36 ms al índice guardado en pantalla (guardar: 23 ms) | Sí |
+| Búsquedas p95 < 50 ms | p50 3,2 ms, p95 25,2 ms, máximo 28,2 ms (12 búsquedas × 3, entre ellas «a», «e», «.so», «>100mb») | Sí |
+| Un cambio se ve en < 2 s | crear 225 ms, borrar 189 ms (inotify) | Sí |
+| App completa < 400 MB | motor con `/` indexado: 49 MB de RSS | Sí (falta medir con la ventana) |
+
+Más detalle:
+
+- inotify: 65.536 watches por usuario (`fs.inotify.max_user_watches`) alcanzan para las 43 k carpetas de `/`; el
+  vigía queda al día («Al día»). Con más carpetas que el límite el volumen se recorre cada 15 min.
+- Lo indexado (105,7 GB) contra lo usado: las carpetas que el usuario no puede leer (`/root`, parte de `/var/lib`)
+  no se cuentan; los hardlinks cuentan una vez.
+- Tests: 181 de Rust en Linux (incluye papelera real con GIO, inotify, zonas, Limpieza, Apps y una instancia), 61 de
+  la interfaz (`src/linux.test.ts`). El build de Windows compila (`cargo check --target x86_64-pc-windows-msvc
+  --tests`); los tests de Windows no se corrieron en esta máquina.
+
+No verificado todavía: la prueba a mano de la ventana (las pestañas sobre `/`, Supr a la papelera, Enter en Archivos,
+Desinstalar en App Center).

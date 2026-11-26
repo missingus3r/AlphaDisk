@@ -7,13 +7,18 @@ pub mod model;
 #[cfg(test)]
 pub mod testutil;
 pub mod paths;
+// Modules that talk to the system have a Windows file and a Linux one with the same interface.
+#[cfg_attr(not(windows), path = "protected_linux.rs")]
 pub mod protected;
 pub mod query;
 pub mod search;
 pub mod settings;
+#[cfg_attr(not(windows), path = "shell_linux.rs")]
 pub mod shell;
+#[cfg_attr(not(windows), path = "single_instance_linux.rs")]
 pub mod single_instance;
 pub mod tabs;
+#[cfg_attr(not(windows), path = "volumes_linux.rs")]
 pub mod volumes;
 
 use elevation::Relaunch;
@@ -38,8 +43,10 @@ fn dev_flags(cdp: Option<u16>, bench: Option<PathBuf>, elevated: bool, release: 
         let (Ok(p), Ok(d)) = (protected::normalize(&p.to_string_lossy()), protected::normalize(&data_dir.to_string_lossy())) else {
             return false;
         };
-        let (p, d) = (p.to_uppercase(), d.to_uppercase());
-        p.len() > d.len() && p.starts_with(&d) && (d.ends_with('\\') || p.as_bytes()[d.len()] == b'\\')
+        // Windows paths compare without case; Unix ones as they are.
+        let (p, d) = if cfg!(windows) { (p.to_uppercase(), d.to_uppercase()) } else { (p, d) };
+        let sep = if cfg!(windows) { b'\\' } else { b'/' };
+        p.len() > d.len() && p.starts_with(&d) && (d.as_bytes().last() == Some(&sep) || p.as_bytes()[d.len()] == sep)
     };
     (None, bench.filter(|b| inside(b)))
 }
@@ -54,10 +61,10 @@ pub fn run() {
         single_instance::focus_existing();
         return;
     };
-    // Without admin, ask Windows for it once (after the instance check, so an open AlphaDisk never costs a
+    // Without admin, ask Windows for it once (Windows only: Linux has no fast mode to elevate for) (after the instance check, so an open AlphaDisk never costs a
     // prompt). Accepted: the elevated copy takes over, waiting for this mutex (`--replace`). Cancelled or
     // failed: this one goes on in slow mode.
-    if !elevated && !elevation::skip_elevation(&args) {
+    if cfg!(windows) && !elevated && !elevation::skip_elevation(&args) {
         let relaunch = elevation::relaunch_args(&args, std::env::var(elevation::BENCH_ENV).ok());
         if elevation::relaunch_elevated(&relaunch) == Relaunch::Started {
             drop(guard);
@@ -65,7 +72,22 @@ pub fn run() {
         }
     }
     // The guard lives as long as the app (until `run` returns or the process exits).
-    let _guard = guard;
+    #[cfg_attr(windows, allow(unused_mut))]
+    let mut _guard = guard;
+    // Linux: a second launch asks this one, through the guard's socket, to come to the front.
+    let app_slot: Arc<std::sync::Mutex<Option<tauri::AppHandle>>> = Arc::default();
+    #[cfg(not(windows))]
+    {
+        let slot = app_slot.clone();
+        _guard.listen(move || {
+            let Some(app) = slot.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+        });
+    }
     let bench = bench_path(&args, std::env::var(elevation::BENCH_ENV).ok());
     // `--cdp-port N`: opens the WebView2 remote debugging port.
     let cdp_port = elevation::arg_value(&args, "--cdp-port").and_then(|v| v.parse::<u16>().ok());
@@ -92,6 +114,7 @@ pub fn run() {
             commands::open_apps_settings
         ])
         .setup(move |app| {
+            *app_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(app.handle().clone());
             let engine = engine::Engine::new(paths::data_dir(), Arc::new(commands::AppSink(app.handle().clone())), elevated);
             engine.set_bench(bench);
             engine.start();
@@ -139,6 +162,21 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(windows))]
+    fn a_release_run_as_root_writes_bench_only_in_its_data_folder() {
+        let data = Path::new("/root/.local/share/AlphaDisk");
+        let b = |s: &str| Some(PathBuf::from(s));
+        assert_eq!(dev_flags(Some(9333), b("/tmp/b.jsonl"), false, true, data), (Some(9333), b("/tmp/b.jsonl")));
+        assert_eq!(dev_flags(Some(9333), b("/etc/passwd"), true, true, data), (None, None));
+        let inside = b("/root/.local/share/AlphaDisk/bench.jsonl");
+        assert_eq!(dev_flags(None, inside.clone(), true, true, data), (None, inside));
+        for out in ["/root/.local/share/AlphaDisk/../evil", "/root/.local/share/AlphaDiskX/b", "/root/.local/share/AlphaDisk", "bench.jsonl"] {
+            assert_eq!(dev_flags(None, b(out), true, true, data).1, None, "{out}");
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn an_elevated_release_ignores_cdp_and_writes_bench_only_in_its_data_folder() {
         let data = Path::new(r"C:\Users\b\AppData\Local\AlphaDisk");
         let b = |s: &str| Some(PathBuf::from(s));

@@ -8,7 +8,9 @@ use crate::model::{AppStatus, EntryRow, SearchPage, SortKey, VolumeInfo, VolumeS
 use crate::protected::{blocked_reason, ProtectedEnv};
 use crate::shell::{self, RecycleReport};
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, Manager, State};
+#[cfg(windows)]
+use tauri::Manager;
+use tauri::{AppHandle, Emitter, State};
 
 /// Emits `index-progress` (a `VolumeStatus`) and `index-changed` (`{ letter }`, or `{ letter, reset: true }`).
 pub struct AppSink(pub AppHandle);
@@ -219,10 +221,11 @@ pub(crate) fn cleanup_rows(e: &Engine, cache: &TabCache, letter: &str, filter: &
 pub async fn apps(engine: State<'_, Arc<Engine>>) -> Result<Vec<apps::AppRow>, String> {
     blocking(&engine, |e| {
         let entries = apps::read_uninstall_entries();
+        let letters: Vec<String> = e.status().volumes.into_iter().map(|v| v.letter).collect();
         // One short read lock per folder, never nested.
         apps::app_rows_with(entries, &|loc| {
-            let letter = loc.trim_start_matches('"').get(..2).filter(|l| l.as_bytes()[1] == b':')?;
-            e.with_index(letter, |idx| apps::folder_size(idx, loc)).flatten()
+            let letter = apps::volume_for(loc, &letters)?;
+            e.with_index(&letter, |idx| apps::folder_size(idx, loc)).flatten()
         })
     })
     .await
@@ -260,7 +263,13 @@ pub async fn check_protected(paths: Vec<String>) -> Result<Vec<(String, String)>
 /// front of the app's.
 #[tauri::command]
 pub async fn recycle(app: AppHandle, paths: Vec<String>) -> Result<RecycleReport, String> {
+    #[cfg(windows)]
     let owner = app.get_webview_window("main").and_then(|w| w.hwnd().ok()).map(|h| h.0 as isize);
+    #[cfg(not(windows))]
+    let owner = {
+        let _ = &app;
+        None
+    };
     off_window(move || shell::recycle_owned(&paths, &ProtectedEnv::from_system(), owner)).await
 }
 

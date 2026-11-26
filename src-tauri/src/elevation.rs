@@ -1,13 +1,24 @@
 //! Running as admin: whether this process is elevated, relaunching it elevated (Windows shows its UAC
 //! prompt) and the arguments that carry what the elevated copy cannot inherit. An elevated process
 //! started through the shell gets a fresh environment, so everything it needs goes on its command line.
+//!
+//! Linux has no fast mode to elevate for (every volume is walked as the user): `is_elevated` only says whether
+//! it runs as root, and the app never relaunches itself there.
+#[cfg(windows)]
 use std::ffi::OsStr;
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED, HANDLE};
+#[cfg(windows)]
 use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+#[cfg(windows)]
 use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+#[cfg(windows)]
 use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
+#[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 /// Skips the relaunch (development and tests).
@@ -29,7 +40,21 @@ pub enum Relaunch {
     Failed(String),
 }
 
+/// True when this process runs as root.
+#[cfg(not(windows))]
+pub fn is_elevated() -> bool {
+    // SAFETY: plain query without arguments.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// Linux never relaunches itself: there is nothing an elevated copy would read faster.
+#[cfg(not(windows))]
+pub fn relaunch_elevated(_args: &[String]) -> Relaunch {
+    Relaunch::Failed("En Linux la app no se abre como administrador.".into())
+}
+
 /// True when this process runs with an elevated token (`TokenElevation`).
+#[cfg(windows)]
 pub fn is_elevated() -> bool {
     // SAFETY: the token handle is closed before returning and `e` is a valid out buffer of its size.
     unsafe {
@@ -114,12 +139,14 @@ pub fn join_args(args: &[String]) -> String {
     args.iter().map(|a| quote_arg(a)).collect::<Vec<_>>().join(" ")
 }
 
+#[cfg(windows)]
 fn wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
 }
 
 /// Starts this same executable elevated (`ShellExecuteExW` with the verb `runas`) with `args`, from the
 /// current folder. Blocks while Windows shows its prompt; `ERROR_CANCELLED` (1223) means the user said no.
+#[cfg(windows)]
 pub fn relaunch_elevated(args: &[String]) -> Relaunch {
     let exe = match std::env::current_exe() {
         Ok(p) => p,

@@ -5,7 +5,7 @@
 <h1 align="center">AlphaDisk</h1>
 
 <p align="center">
-  Instant file search and disk usage for Windows, in one window.<br>
+  Instant file search and disk usage for Windows and Linux, in one window.<br>
   Tauri 2 · Rust · SolidJS — version 0.1.2
 </p>
 
@@ -61,6 +61,16 @@ Measured on the development machine (a 1 TB C: drive with 3.8 million files, as 
 | Search (95th percentile), on a synthetic index of 1.5 million entries | 26 ms |
 | A file change shows up | about 0.2 s |
 
+On Linux every disk is walked as your own user (no root, no raw reads): the walk runs in parallel, never crosses into another mounted disk, and inotify follows the changes. Measured on a Linux laptop (Ubuntu 26.04, NVMe, `/` with 316,000 files, release build):
+
+| | Result |
+| --- | --- |
+| Full index of `/` | 0.56 s |
+| Data on screen when reopening | 36 ms |
+| Search (95th percentile) | 25 ms |
+| A file change shows up | about 0.2 s |
+| Memory after indexing | 49 MB |
+
 Memory is the open issue. On disks with millions of files, the index takes about 110 bytes per entry (around 510 MB for 4.8 million entries). Shrinking it is the goal of version 0.2. Details: [`docs/es/Verification.md`](docs/es/Verification.md).
 
 ## Libraries
@@ -69,14 +79,15 @@ Memory is the open issue. On disks with millions of files, the index takes about
 | --- | --- |
 | Window and backend | [Tauri 2](https://tauri.app) (Rust) on WebView2 |
 | UI | [SolidJS](https://www.solidjs.com) 1.9, TypeScript and Vite 8 |
-| Index and Windows | windows-sys and windows (MFT, USN journal, Recycle Bin, shell), rayon, notify, winreg, twox-hash |
+| Index and Windows | windows-sys and windows (MFT, USN journal, Recycle Bin, shell), rayon, winreg, twox-hash |
+| Linux | WebKitGTK, GIO (open, show in Files, the trash), libc (inotify, `lstat`, I/O priority) |
 | Tests | Vitest and `cargo test` |
 
 ## Building
 
-Windows 10 and 11 only.
+Windows 10 and 11, and Linux (tested on Ubuntu 26.04 with GNOME).
 
-Requirements:
+Requirements on Windows:
 
 - Node 22
 - Stable Rust (MSVC toolchain) and Visual Studio Build Tools with "Desktop development with C++" (see the [Tauri prerequisites](https://tauri.app/start/prerequisites/))
@@ -90,11 +101,17 @@ npx tauri dev                  # development, with hot reload
 npx tauri build --no-bundle    # builds src-tauri\target\release\alphadisk.exe
 ```
 
+Requirements on Linux: Node 22, stable Rust (rustup) and the [Tauri system packages](https://tauri.app/start/prerequisites/#linux) (`libwebkit2gtk-4.1-dev`, `build-essential`, `libssl-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`). The same `npm install` and `npx tauri dev` / `npx tauri build --no-bundle` work; the binary is `src-tauri/target/release/alphadisk`.
+
 To cut a release, double-click `build-release.bat` (or run `node scripts/release.mjs --patch`). It bumps the version, commits and tags it, builds, and installs to `%LOCALAPPDATA%\AlphaDisk\versiones\<version>` with a desktop shortcut.
 
-Settings and saved indexes live in `%LOCALAPPDATA%\AlphaDisk`.
+On Linux, `./build-release.sh` does the same: it installs to `~/.local/share/AlphaDisk/versiones/<version>` with an entry in the applications menu and an "AlphaDisk <version>" launcher on the desktop.
 
-Tests: `npx vitest run` and `npx tsc --noEmit`, plus `cargo test` inside `src-tauri`. The live tests read the real C: drive (read-only) and need administrator, so they are opt-in. The exact commands are in [`CLAUDE.md`](CLAUDE.md).
+Settings and saved indexes live in `%LOCALAPPDATA%\AlphaDisk` on Windows and in `~/.local/share/AlphaDisk` on Linux.
+
+What changes on Linux: the volumes are the mounted disks (`/`, `/home`, a USB disk under `/media`…) instead of drive letters, and `/` is selected the first time. Open uses each file's default app, Enter shows it selected in Files, and Supr sends it to the desktop trash; nothing is ever deleted for good. The system folders (`/usr`, `/etc`, `/var`…), the programs in `/opt` and `/snap`, the trash and your own top-level folders are protected. Apps lists the apt packages with a menu entry, the snaps and the flatpaks; "Desinstalar" opens App Center. If inotify cannot watch every folder (the `fs.inotify.max_user_watches` limit), the disk is walked again every 15 minutes instead.
+
+Tests: `npx vitest run` and `npx tsc --noEmit`, plus `cargo test` inside `src-tauri`. The live tests read the real C: drive (read-only) and need administrator, so they are opt-in. On Linux the opt-in live test is `cargo test --release --test live_linux -- --ignored --nocapture`. The exact commands are in [`CLAUDE.md`](CLAUDE.md).
 
 ## More documentation (in Spanish)
 

@@ -5,7 +5,7 @@
 <h1 align="center">AlphaDisk</h1>
 
 <p align="center">
-  Búsqueda de archivos instantánea y uso de disco para Windows, en una sola ventana.<br>
+  Búsqueda de archivos instantánea y uso de disco para Windows y Linux, en una sola ventana.<br>
   Tauri 2 · Rust · SolidJS — versión 0.1.2
 </p>
 
@@ -61,6 +61,16 @@ Medido en la máquina de desarrollo (un disco C: de 1 TB con 3,8 millones de arc
 | Búsqueda (percentil 95), sobre un índice sintético de 1,5 millones de entradas | 26 ms |
 | Un cambio en un archivo aparece | unos 0,2 s |
 
+En Linux cada disco se recorre con tu propio usuario (sin root ni lecturas crudas del disco): el recorrido va en paralelo, nunca se mete en otro disco montado, e inotify sigue los cambios. Medido en una notebook con Linux (Ubuntu 26.04, NVMe, `/` con 316.000 archivos, build release):
+
+| | Resultado |
+| --- | --- |
+| Índice completo de `/` | 0,56 s |
+| Datos en pantalla al volver a abrir | 36 ms |
+| Búsqueda (percentil 95) | 25 ms |
+| Un cambio en un archivo aparece | unos 0,2 s |
+| Memoria después de indexar | 49 MB |
+
 Lo que queda pendiente es la memoria. En discos con millones de archivos, el índice ocupa unos 110 bytes por entrada (unos 510 MB para 4,8 millones de entradas). Achicarlo es el objetivo de la versión 0.2. Detalles en [`docs/es/Verification.md`](docs/es/Verification.md).
 
 ## Bibliotecas
@@ -69,14 +79,15 @@ Lo que queda pendiente es la memoria. En discos con millones de archivos, el ín
 | --- | --- |
 | Ventana y backend | [Tauri 2](https://tauri.app) (Rust) sobre WebView2 |
 | Interfaz | [SolidJS](https://www.solidjs.com) 1.9, TypeScript y Vite 8 |
-| Índice y Windows | windows-sys y windows (MFT, diario USN, papelera, shell), rayon, notify, winreg, twox-hash |
+| Índice y Windows | windows-sys y windows (MFT, diario USN, papelera, shell), rayon, winreg, twox-hash |
+| Linux | WebKitGTK, GIO (abrir, mostrar en Archivos, la papelera), libc (inotify, `lstat`, prioridad de E/S) |
 | Tests | Vitest y `cargo test` |
 
 ## Compilar
 
-Solo Windows 10 y 11.
+Windows 10 y 11, y Linux (probado en Ubuntu 26.04 con GNOME).
 
-Requisitos:
+Requisitos en Windows:
 
 - Node 22
 - Rust estable (toolchain MSVC) y Visual Studio Build Tools con "Desarrollo para el escritorio con C++" (ver los [requisitos de Tauri](https://tauri.app/start/prerequisites/))
@@ -90,11 +101,17 @@ npx tauri dev                  # desarrollo, con recarga en caliente
 npx tauri build --no-bundle    # genera src-tauri\target\release\alphadisk.exe
 ```
 
+Requisitos en Linux: Node 22, Rust estable (rustup) y los [paquetes del sistema de Tauri](https://tauri.app/start/prerequisites/#linux) (`libwebkit2gtk-4.1-dev`, `build-essential`, `libssl-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`). Sirven los mismos `npm install` y `npx tauri dev` / `npx tauri build --no-bundle`; el binario es `src-tauri/target/release/alphadisk`.
+
 Para sacar una versión, doble clic en `build-release.bat` (o `node scripts/release.mjs --patch`). Sube el número de versión, hace el commit y el tag, compila e instala en `%LOCALAPPDATA%\AlphaDisk\versiones\<versión>` con un acceso directo en el escritorio.
 
-La configuración y los índices guardados están en `%LOCALAPPDATA%\AlphaDisk`.
+En Linux, `./build-release.sh` hace lo mismo: instala en `~/.local/share/AlphaDisk/versiones/<versión>` con una entrada en el menú de aplicaciones y un lanzador «AlphaDisk <versión>» en el escritorio.
 
-Tests: `npx vitest run` y `npx tsc --noEmit`, y `cargo test` dentro de `src-tauri`. Los tests en vivo leen el disco C: real (solo lectura) y necesitan administrador, por eso hay que pedirlos aparte. Los comandos exactos están en [`CLAUDE.md`](CLAUDE.md).
+La configuración y los índices guardados están en `%LOCALAPPDATA%\AlphaDisk` en Windows y en `~/.local/share/AlphaDisk` en Linux.
+
+Qué cambia en Linux: los volúmenes son los discos montados (`/`, `/home`, un disco USB en `/media`…) en vez de letras, y la primera vez viene elegido `/`. Abrir usa la aplicación de cada archivo, Enter lo muestra seleccionado en Archivos y Supr lo manda a la papelera del escritorio; nunca se borra nada para siempre. Están protegidas las carpetas del sistema (`/usr`, `/etc`, `/var`…), los programas de `/opt` y `/snap`, la papelera y tus carpetas personales. Apps muestra los paquetes de apt que tienen entrada en el menú, los snaps y los flatpaks; «Desinstalar» abre App Center. Si inotify no puede vigilar todas las carpetas (el límite `fs.inotify.max_user_watches`), el disco se vuelve a recorrer cada 15 minutos.
+
+Tests: `npx vitest run` y `npx tsc --noEmit`, y `cargo test` dentro de `src-tauri`. Los tests en vivo leen el disco C: real (solo lectura) y necesitan administrador, por eso hay que pedirlos aparte. En Linux, el test en vivo es `cargo test --release --test live_linux -- --ignored --nocapture`. Los comandos exactos están en [`CLAUDE.md`](CLAUDE.md).
 
 ## Más documentación
 

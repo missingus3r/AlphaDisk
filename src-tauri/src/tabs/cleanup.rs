@@ -5,6 +5,7 @@
 //! up paths. Nothing is ever chosen here; the window starts with everything unmarked.
 use crate::index::{EntryId, Flags, Index};
 use crate::query::Query;
+#[cfg(windows)]
 use crate::tabs::projects::Project;
 use serde::Serialize;
 use std::collections::HashSet;
@@ -15,8 +16,10 @@ const TEMP_MIN_AGE: i64 = DAY;
 const DOWNLOADS_MIN_AGE: i64 = 90 * DAY;
 const DEPS_MIN_AGE: i64 = 60 * DAY;
 /// How deep the browser folders are looked for under a profile root (`Default\Cache\Cache_Data` is 3).
+#[cfg(windows)]
 const BROWSER_DEPTH: usize = 5;
 
+#[cfg(windows)]
 /// The folders and the clock the groups are computed from.
 #[derive(Clone, Debug)]
 pub struct CleanupEnv {
@@ -31,6 +34,7 @@ pub struct CleanupEnv {
     pub downloads: String,
 }
 
+#[cfg(windows)]
 impl CleanupEnv {
     /// This PC's folders: `%TEMP%` in its long spelling (the variable often holds the 8.3 one), the known
     /// folders for Downloads (it may have been moved), the environment for the rest.
@@ -53,6 +57,13 @@ impl CleanupEnv {
         }
     }
 }
+
+// Linux has its own folders and rules (`cleanup_linux.rs`); the helpers above and below are shared.
+#[cfg(not(windows))]
+#[path = "cleanup_linux.rs"]
+mod linux;
+#[cfg(not(windows))]
+pub use linux::{cleanup_groups, running_processes, CleanupEnv};
 
 /// What the group's button does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -79,6 +90,7 @@ pub struct CleanupGroup {
     pub action: GroupAction,
 }
 
+#[cfg(windows)]
 /// Names (lowercase) of the programs running now, one snapshot.
 pub fn running_processes() -> HashSet<String> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
@@ -192,9 +204,13 @@ struct Browser {
     exe: &'static str,
 }
 
+#[cfg(windows)]
 const CHROME: Browser = Browser { name: "Chrome", exe: "chrome.exe" };
+#[cfg(windows)]
 const EDGE: Browser = Browser { name: "Edge", exe: "msedge.exe" };
+#[cfg(windows)]
 const OPERA: Browser = Browser { name: "Opera", exe: "opera.exe" };
+#[cfg(windows)]
 const FIREFOX: Browser = Browser { name: "Firefox", exe: "firefox.exe" };
 
 /// A group of `ids` (largest first, no repeats, nothing empty); `None` when nothing is left.
@@ -236,10 +252,12 @@ fn largest_first(groups: &mut [CleanupGroup]) {
     groups.sort_by_key(|g| (g.action == GroupAction::OpenRecycleBin, std::cmp::Reverse(g.alloc)));
 }
 
+#[cfg(windows)]
 fn join(path: &str, rest: &str) -> String {
     format!("{}\\{rest}", path.trim_end_matches('\\'))
 }
 
+#[cfg(windows)]
 /// Every group with something in it, in the order the tab shows them.
 pub fn cleanup_groups(idx: &Index, projects: &[Project], env: &CleanupEnv, running: &dyn Fn(&str) -> bool) -> Vec<CleanupGroup> {
     let now = env.now;
@@ -316,6 +334,7 @@ pub fn cleanup_groups(idx: &Index, projects: &[Project], env: &CleanupEnv, runni
     out
 }
 
+#[cfg(windows)]
 #[cfg(test)]
 mod tests {
     use super::*;

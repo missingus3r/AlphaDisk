@@ -6,24 +6,18 @@
 use super::{EntryId, Flags, Index, NewEntry, ScanProgress, ROOT};
 use crate::categories::classify_ext;
 use crate::model::Category;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
-use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use windows_sys::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::Storage::FileSystem::{
-    FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FIND_FIRST_EX_LARGE_FETCH,
-    WIN32_FIND_DATAW,
-};
+
+pub(crate) use sys::set_background;
+use sys::{list_dir, stat_path_sys, VolumeId};
 
 const PROGRESS_EVERY: u64 = 50_000;
-/// Seconds between 1601-01-01 and 1970-01-01.
-const FILETIME_UNIX_DELTA: i64 = 11_644_473_600;
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn round_up(size: u64, cluster: u64) -> u64 {
     if cluster == 0 || size == 0 {
         size
@@ -49,11 +43,27 @@ fn category_of(name: &str) -> Category {
     }
 }
 
+/// One entry of a folder listing, as the system gave it.
 struct Raw {
     name: String,
-    attrs: u32,
+    /// `Flags` bits: `DIR`, `HIDDEN`, `SYSTEM`, and `REPARSE` for a folder that is not followed (a junction or
+    /// link on Windows; another file system mounted there on Linux).
+    flags: u8,
     size: u64,
+    /// Bytes it takes on the disk (0 for folders).
+    alloc: u64,
     mtime: i64,
+    /// Linux: a file with more than one hard link, by its inode: counted once.
+    link: Option<u64>,
+}
+
+impl Raw {
+    fn is_dir(&self) -> bool {
+        self.flags & Flags::DIR != 0
+    }
+    fn followed(&self) -> bool {
+        self.is_dir() && self.flags & Flags::REPARSE == 0
+    }
 }
 
 struct Listing {
@@ -63,75 +73,178 @@ struct Listing {
     denied: bool,
 }
 
-fn wide_pattern(dir: &Path) -> Vec<u16> {
-    let mut w: Vec<u16> = dir.as_os_str().encode_wide().collect();
-    while w.last() == Some(&(b'\\' as u16)) {
-        w.pop();
+/// Windows: `FindFirstFileExW` with large fetch and the `\\?\` prefix; sizes rounded to the cluster.
+#[cfg(windows)]
+mod sys {
+    use super::{round_up, Flags, PathMeta, Raw};
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::MetadataExt;
+    use std::path::Path;
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FIND_FIRST_EX_LARGE_FETCH,
+        WIN32_FIND_DATAW,
+    };
+
+    /// Seconds between 1601-01-01 and 1970-01-01.
+    const FILETIME_UNIX_DELTA: i64 = 11_644_473_600;
+
+    /// Nothing to tell volumes apart by: Windows walks never cross into another drive (junctions are not followed).
+    #[derive(Clone, Copy)]
+    pub struct VolumeId;
+
+    impl VolumeId {
+        pub fn of(_root: &Path) -> std::io::Result<VolumeId> {
+            std::fs::metadata(_root).map(|_| VolumeId)
+        }
     }
-    let prefix: Vec<u16> = r"\\?\".encode_utf16().collect();
-    let mut out = if w.starts_with(&prefix) { vec![] } else { prefix };
-    out.extend(w);
-    out.extend(r"\*".encode_utf16());
-    out.push(0);
-    out
+
+    fn wide_pattern(dir: &Path) -> Vec<u16> {
+        let mut w: Vec<u16> = dir.as_os_str().encode_wide().collect();
+        while w.last() == Some(&(b'\\' as u16)) {
+            w.pop();
+        }
+        let prefix: Vec<u16> = r"\\?\".encode_utf16().collect();
+        let mut out = if w.starts_with(&prefix) { vec![] } else { prefix };
+        out.extend(w);
+        out.extend(r"\*".encode_utf16());
+        out.push(0);
+        out
+    }
+
+    fn attr_flags(attrs: u32) -> u8 {
+        let mut f = 0;
+        if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            f |= Flags::DIR;
+        }
+        if attrs & FILE_ATTRIBUTE_HIDDEN != 0 {
+            f |= Flags::HIDDEN;
+        }
+        if attrs & FILE_ATTRIBUTE_SYSTEM != 0 {
+            f |= Flags::SYSTEM;
+        }
+        if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            f |= Flags::REPARSE;
+        }
+        f
+    }
+
+    /// Lists one folder. `Err(true)` means access denied, `Err(false)` any other failure (gone, etc.).
+    pub fn list_dir(dir: &Path, cluster: u64, _vol: VolumeId) -> Result<Vec<Raw>, bool> {
+        let pat = wide_pattern(dir);
+        // SAFETY: `fd` is a valid out buffer for the whole search; the handle is closed before returning.
+        unsafe {
+            let mut fd: WIN32_FIND_DATAW = std::mem::zeroed();
+            let h = FindFirstFileExW(pat.as_ptr(), FindExInfoBasic, &mut fd as *mut _ as *mut _, FindExSearchNameMatch, std::ptr::null(), FIND_FIRST_EX_LARGE_FETCH);
+            if h == INVALID_HANDLE_VALUE {
+                return Err(GetLastError() == ERROR_ACCESS_DENIED);
+            }
+            let mut out = Vec::new();
+            loop {
+                let len = fd.cFileName.iter().position(|&c| c == 0).unwrap_or(fd.cFileName.len());
+                let name = String::from_utf16_lossy(&fd.cFileName[..len]);
+                if name != "." && name != ".." {
+                    let ft = ((fd.ftLastWriteTime.dwHighDateTime as u64) << 32) | fd.ftLastWriteTime.dwLowDateTime as u64;
+                    let flags = attr_flags(fd.dwFileAttributes);
+                    let is_dir = flags & Flags::DIR != 0;
+                    let size = if is_dir { 0 } else { ((fd.nFileSizeHigh as u64) << 32) | fd.nFileSizeLow as u64 };
+                    out.push(Raw { name, flags, size, alloc: round_up(size, cluster), mtime: (ft / 10_000_000) as i64 - FILETIME_UNIX_DELTA, link: None });
+                }
+                if FindNextFileW(h, &mut fd) == 0 {
+                    break; // ERROR_NO_MORE_FILES, or an error that ends the listing with what was read
+                }
+            }
+            FindClose(h);
+            Ok(out)
+        }
+    }
+
+    /// Background mode for the calling thread (`THREAD_MODE_BACKGROUND_BEGIN`: low CPU and I/O priority), or
+    /// back to normal.
+    pub(crate) fn set_background(on: bool) {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END};
+        // SAFETY: affects only the calling thread.
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), if on { THREAD_MODE_BACKGROUND_BEGIN } else { THREAD_MODE_BACKGROUND_END });
+        }
+    }
+
+    pub fn stat_path_sys(p: &Path, cluster: u64) -> Option<PathMeta> {
+        let m = std::fs::symlink_metadata(p).ok()?;
+        let is_dir = m.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0;
+        let size = if is_dir { 0 } else { m.len() };
+        let reparse = m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+        Some(PathMeta { is_dir, size, alloc: if is_dir { 0 } else { round_up(size, cluster) }, mtime: super::mtime_of(&m), reparse })
+    }
 }
 
-/// Lists one folder. `Err(true)` means access denied, `Err(false)` any other failure (gone, etc.).
-fn list_dir(dir: &Path) -> Result<Vec<Raw>, bool> {
-    let pat = wide_pattern(dir);
-    // SAFETY: `fd` is a valid out buffer for the whole search; the handle is closed before returning.
-    unsafe {
-        let mut fd: WIN32_FIND_DATAW = std::mem::zeroed();
-        let h = FindFirstFileExW(pat.as_ptr(), FindExInfoBasic, &mut fd as *mut _ as *mut _, FindExSearchNameMatch, std::ptr::null(), FIND_FIRST_EX_LARGE_FETCH);
-        if h == INVALID_HANDLE_VALUE {
-            return Err(GetLastError() == ERROR_ACCESS_DENIED);
+/// Linux: `read_dir` plus an `lstat` per entry (links are never followed). Sizes are the blocks each file takes
+/// (sparse files count what they use), and a folder on another file system (a disk mounted inside the volume,
+/// `/proc`, `/sys`…) is listed but not walked into.
+#[cfg(not(windows))]
+mod sys {
+    use super::{Flags, PathMeta, Raw};
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+
+    /// The device of the volume's root: folders on another one are mount points.
+    #[derive(Clone, Copy)]
+    pub struct VolumeId(u64);
+
+    impl VolumeId {
+        pub fn of(root: &Path) -> std::io::Result<VolumeId> {
+            std::fs::metadata(root).map(|m| VolumeId(m.dev()))
         }
+    }
+
+    fn raw_of(name: String, m: &std::fs::Metadata, vol: VolumeId) -> Raw {
+        let is_dir = m.file_type().is_dir();
+        let mut flags = if is_dir { Flags::DIR } else { 0 };
+        if is_dir && m.dev() != vol.0 {
+            flags |= Flags::REPARSE;
+        }
+        let (size, alloc) = if is_dir { (0, 0) } else { (m.len(), m.blocks() * 512) };
+        let link = (!is_dir && m.nlink() > 1).then_some(m.ino());
+        Raw { name, flags, size, alloc, mtime: m.mtime(), link }
+    }
+
+    /// Lists one folder. `Err(true)` means permission denied, `Err(false)` any other failure (gone, etc.). Names
+    /// that are not UTF-8 are shown with replacement characters (and cannot be opened from the app).
+    pub fn list_dir(dir: &Path, _cluster: u64, vol: VolumeId) -> Result<Vec<Raw>, bool> {
+        let rd = std::fs::read_dir(dir).map_err(|e| e.kind() == std::io::ErrorKind::PermissionDenied)?;
         let mut out = Vec::new();
-        loop {
-            let len = fd.cFileName.iter().position(|&c| c == 0).unwrap_or(fd.cFileName.len());
-            let name = String::from_utf16_lossy(&fd.cFileName[..len]);
-            if name != "." && name != ".." {
-                let ft = ((fd.ftLastWriteTime.dwHighDateTime as u64) << 32) | fd.ftLastWriteTime.dwLowDateTime as u64;
-                out.push(Raw {
-                    name,
-                    attrs: fd.dwFileAttributes,
-                    size: ((fd.nFileSizeHigh as u64) << 32) | fd.nFileSizeLow as u64,
-                    mtime: (ft / 10_000_000) as i64 - FILETIME_UNIX_DELTA,
-                });
-            }
-            if FindNextFileW(h, &mut fd) == 0 {
-                break; // ERROR_NO_MORE_FILES, or an error that ends the listing with what was read
-            }
+        for e in rd.flatten() {
+            // `DirEntry::metadata` is an `lstat` relative to the open folder.
+            let Ok(m) = e.metadata() else { continue };
+            out.push(raw_of(e.file_name().to_string_lossy().into_owned(), &m, vol));
         }
-        FindClose(h);
         Ok(out)
     }
-}
 
-fn attr_flags(attrs: u32) -> u8 {
-    let mut f = 0;
-    if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
-        f |= Flags::DIR;
-    }
-    if attrs & FILE_ATTRIBUTE_HIDDEN != 0 {
-        f |= Flags::HIDDEN;
-    }
-    if attrs & FILE_ATTRIBUTE_SYSTEM != 0 {
-        f |= Flags::SYSTEM;
-    }
-    if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        f |= Flags::REPARSE;
-    }
-    f
-}
+    const IOPRIO_WHO_PROCESS: libc::c_int = 1;
+    const IOPRIO_CLASS_SHIFT: libc::c_int = 13;
+    const IOPRIO_CLASS_IDLE: libc::c_int = 3;
 
-/// Background mode for the calling thread (`THREAD_MODE_BACKGROUND_BEGIN`: low CPU and I/O priority), or back
-/// to normal.
-pub(crate) fn set_background(on: bool) {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END};
-    // SAFETY: affects only the calling thread.
-    unsafe {
-        SetThreadPriority(GetCurrentThread(), if on { THREAD_MODE_BACKGROUND_BEGIN } else { THREAD_MODE_BACKGROUND_END });
+    /// Background mode for the calling thread: idle I/O class and `SCHED_BATCH`, or back to the defaults. (Nice
+    /// values or `SCHED_IDLE` could not be undone without privileges.)
+    pub(crate) fn set_background(on: bool) {
+        let prio = if on { IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT } else { 0 };
+        // SAFETY: plain system calls on the calling thread (`who` 0) with valid arguments.
+        unsafe {
+            libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, prio);
+            let param = libc::sched_param { sched_priority: 0 };
+            libc::sched_setscheduler(0, if on { libc::SCHED_BATCH } else { libc::SCHED_OTHER }, &param);
+        }
+    }
+
+    /// `reparse`: a folder on another file system than its parent (a mount point).
+    pub fn stat_path_sys(p: &Path, _cluster: u64) -> Option<PathMeta> {
+        let m = std::fs::symlink_metadata(p).ok()?;
+        let is_dir = m.file_type().is_dir();
+        let reparse = is_dir && p.parent().and_then(|d| std::fs::metadata(d).ok()).is_some_and(|d| d.dev() != m.dev());
+        let size = if is_dir { 0 } else { m.len() };
+        Some(PathMeta { is_dir, size, alloc: if is_dir { 0 } else { m.blocks() * 512 }, mtime: super::mtime_of(&m), reparse })
     }
 }
 
@@ -156,7 +269,7 @@ pub fn scan_walk(root: &Path, root_name: &str, cluster: u64, background: bool, c
     if cancel.load(Ordering::Relaxed) {
         return Err(interrupted());
     }
-    std::fs::metadata(root)?;
+    let vol = VolumeId::of(root)?;
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8);
     let mut builder = rayon::ThreadPoolBuilder::new().num_threads(threads);
     if background {
@@ -169,7 +282,7 @@ pub fn scan_walk(root: &Path, root_name: &str, cluster: u64, background: bool, c
     let spawn = |parent: EntryId, path: PathBuf| {
         let tx = tx.clone();
         pool.spawn(move || {
-            let (entries, denied) = match list_dir(&path) {
+            let (entries, denied) = match list_dir(&path, cluster, vol) {
                 Ok(e) => (e, false),
                 Err(d) => (Vec::new(), d),
             };
@@ -181,6 +294,7 @@ pub fn scan_walk(root: &Path, root_name: &str, cluster: u64, background: bool, c
     let mut prog = ScanProgress::default();
     let mut next_report = PROGRESS_EVERY;
     let mut pending = 1usize;
+    let mut linked: HashSet<u64> = HashSet::new();
     spawn(ROOT, root.to_path_buf());
     while pending > 0 {
         let l = rx.recv().map_err(|_| io::Error::other("walk workers vanished"))?;
@@ -192,15 +306,17 @@ pub fn scan_walk(root: &Path, root_name: &str, cluster: u64, background: bool, c
             idx.add_flags(l.parent, Flags::NO_ACCESS);
         }
         for r in l.entries {
-            if cloud && l.parent == ROOT && r.attrs & FILE_ATTRIBUTE_DIRECTORY != 0 && is_cloud_internal(&r.name) {
+            if cloud && l.parent == ROOT && r.is_dir() && is_cloud_internal(&r.name) {
                 continue;
             }
-            let is_dir = r.attrs & FILE_ATTRIBUTE_DIRECTORY != 0;
-            let flags = Flags(attr_flags(r.attrs));
-            let (size, alloc) = if is_dir { (0, 0) } else { (r.size, round_up(r.size, cluster)) };
-            let id = idx.add(NewEntry { parent: l.parent, name: &r.name, size, alloc, mtime: r.mtime, flags });
-            if is_dir {
-                if r.attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+            // A file with several hard links takes its blocks once: the other names count 0.
+            let alloc = match r.link {
+                Some(ino) if !linked.insert(ino) => 0,
+                _ => r.alloc,
+            };
+            let id = idx.add(NewEntry { parent: l.parent, name: &r.name, size: r.size, alloc, mtime: r.mtime, flags: Flags(r.flags) });
+            if r.is_dir() {
+                if r.followed() {
                     pending += 1;
                     spawn(id, l.path.join(&r.name));
                 }
@@ -242,11 +358,7 @@ fn mtime_of(m: &std::fs::Metadata) -> i64 {
 
 /// Metadata of a path without following links (`None` when it does not exist or cannot be read).
 pub fn stat_path(p: &Path, cluster: u64) -> Option<PathMeta> {
-    let m = std::fs::symlink_metadata(p).ok()?;
-    let is_dir = m.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0;
-    let size = if is_dir { 0 } else { m.len() };
-    let reparse = m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
-    Some(PathMeta { is_dir, size, alloc: if is_dir { 0 } else { round_up(size, cluster) }, mtime: mtime_of(&m), reparse })
+    stat_path_sys(p, cluster)
 }
 
 /// The entries of folder `dir` with their metadata, from the disk (empty when it cannot be read).
@@ -299,9 +411,17 @@ pub fn list_trees(dirs: &[PathBuf], cluster: u64) -> HashMap<PathBuf, Vec<(Strin
     out
 }
 
-/// Path components below `root` (case-insensitive prefix match); `None` when outside it.
+/// Path components below `root` (on Windows any case matches; Unix names are compared exactly); `None` when
+/// outside it.
 fn rel_components(root: &Path, p: &Path) -> Option<Vec<String>> {
-    let low = |c: std::path::Component| c.as_os_str().to_string_lossy().to_lowercase();
+    let key = |c: std::path::Component| {
+        let s = c.as_os_str().to_string_lossy();
+        if cfg!(windows) {
+            s.to_lowercase()
+        } else {
+            s.into_owned()
+        }
+    };
     let mut rc = root.components();
     let mut pc = p.components();
     loop {
@@ -309,7 +429,7 @@ fn rel_components(root: &Path, p: &Path) -> Option<Vec<String>> {
             (None, first) => {
                 return Some(first.into_iter().chain(pc).map(|c| c.as_os_str().to_string_lossy().to_string()).collect());
             }
-            (Some(a), Some(b)) if low(a) == low(b) => {}
+            (Some(a), Some(b)) if key(a) == key(b) => {}
             _ => return None,
         }
     }
@@ -333,26 +453,39 @@ fn rescan_dir(idx: &mut Index, id: EntryId, path: &Path, list: &dyn Fn(&Path) ->
     }
 }
 
-/// The children of the folders a batch touches, by lowercase name: each folder is listed once per batch, not
-/// once per changed name (thousands of new names in one folder were a full scan of it for each one).
+/// The children of the folders a batch touches, by name as the file system compares it (lowercase on Windows,
+/// exact on Unix): each folder is listed once per batch, not once per changed name (thousands of new names in
+/// one folder were a full scan of it for each one).
 #[derive(Default)]
 struct Kids(HashMap<EntryId, HashMap<String, EntryId>>);
 
+fn key_of(idx: &Index, id: EntryId) -> &str {
+    if idx.case_sensitive() {
+        idx.name(id)
+    } else {
+        idx.name_lower(id)
+    }
+}
+
 impl Kids {
     fn get(&mut self, idx: &Index, dir: EntryId, name: &str) -> Option<EntryId> {
-        let map = self.0.entry(dir).or_insert_with(|| idx.children(dir).into_iter().map(|c| (idx.name_lower(c).to_string(), c)).collect());
-        map.get(&name.to_lowercase()).copied()
+        let map = self.0.entry(dir).or_insert_with(|| idx.children(dir).into_iter().map(|c| (key_of(idx, c).to_string(), c)).collect());
+        if idx.case_sensitive() {
+            map.get(name).copied()
+        } else {
+            map.get(&name.to_lowercase()).copied()
+        }
     }
 
     fn added(&mut self, idx: &Index, dir: EntryId, id: EntryId) {
         if let Some(m) = self.0.get_mut(&dir) {
-            m.insert(idx.name_lower(id).to_string(), id);
+            m.insert(key_of(idx, id).to_string(), id);
         }
     }
 
     fn removed(&mut self, idx: &Index, dir: EntryId, id: EntryId) {
         if let Some(m) = self.0.get_mut(&dir) {
-            m.remove(idx.name_lower(id));
+            m.remove(key_of(idx, id));
         }
         self.0.remove(&id);
     }
@@ -430,7 +563,13 @@ mod tests {
     use super::*;
     use crate::index::ROOT;
     use std::fs;
+    #[cfg(windows)]
     use std::process::Command;
+
+    /// `root` joined with `rel` (written with `\\`) in this system's separator.
+    fn at(root: &str, rel: &str) -> String {
+        format!("{root}{}{}", std::path::MAIN_SEPARATOR, rel.replace('\\', std::path::MAIN_SEPARATOR_STR))
+    }
 
     fn scan(root: &Path, cluster: u64) -> Index {
         let name = root.to_string_lossy().to_string();
@@ -444,7 +583,7 @@ mod tests {
         fs::write(t.path().join("a").join("b").join("c.txt"), vec![0u8; 1000]).unwrap();
         fs::write(t.path().join("d.bin"), vec![0u8; 5000]).unwrap();
         let idx = scan(t.path(), 4096);
-        let c = idx.find_path(&format!("{}\\a\\b\\c.txt", idx.root_name())).unwrap();
+        let c = idx.find_path(&at(idx.root_name(), "a\\b\\c.txt")).unwrap();
         let d = idx.find_child(ROOT, "d.bin").unwrap();
         assert_eq!(idx.size(c), 1000);
         assert_eq!(idx.alloc(c), 4096);
@@ -456,6 +595,29 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(windows))]
+    fn walk_does_not_follow_links_nor_other_disks() {
+        let t = tempfile::tempdir().unwrap();
+        fs::write(t.path().join("f.txt"), b"x").unwrap();
+        std::os::unix::fs::symlink(t.path(), t.path().join("loop")).unwrap();
+        let idx = scan(t.path(), 4096);
+        let l = idx.find_child(ROOT, "loop").unwrap();
+        assert!(!idx.is_dir(l), "a link is listed as itself, never walked into");
+        assert!(idx.children(l).is_empty());
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn mount_points_are_listed_but_not_walked() {
+        let entries = sys::list_dir(Path::new("/"), 4096, sys::VolumeId::of(Path::new("/")).unwrap()).unwrap();
+        let proc_ = entries.iter().find(|r| r.name == "proc").expect("/proc");
+        assert!(proc_.is_dir() && !proc_.followed(), "/proc is another file system");
+        let usr = entries.iter().find(|r| r.name == "usr").expect("/usr");
+        assert!(usr.followed());
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn walk_skips_junction_loop() {
         let t = tempfile::tempdir().unwrap();
         fs::write(t.path().join("f.txt"), b"x").unwrap();
@@ -470,6 +632,25 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(windows))]
+    fn walk_marks_no_access_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let locked = t.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::write(locked.join("secret.txt"), b"x").unwrap();
+        fs::write(t.path().join("ok.txt"), b"x").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let idx = scan(t.path(), 4096);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let l = idx.find_child(ROOT, "locked").unwrap();
+        assert!(idx.flags(l).has(Flags::NO_ACCESS));
+        assert!(idx.children(l).is_empty());
+        assert!(idx.find_child(ROOT, "ok.txt").is_some());
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn walk_marks_no_access_dirs() {
         let t = tempfile::tempdir().unwrap();
         fs::create_dir(t.path().join("locked")).unwrap();
@@ -636,10 +817,10 @@ mod tests {
         let t = drive_like_tree();
         let name = t.path().to_string_lossy().to_string();
         let idx = scan_walk(t.path(), &name, 4096, false, true, &|_| {}, &AtomicBool::new(false)).unwrap();
-        assert!(idx.find_path(&format!(r"{name}\.Encrypted")).is_none(), "the drive's internal copy is not indexed");
-        assert!(idx.find_path(&format!(r"{name}\.Encrypted\Docs")).is_none());
-        assert!(idx.find_path(&format!(r"{name}\Docs\.Encrypted")).is_some(), "only the one at the root");
-        assert!(idx.find_path(&format!(r"{name}\.shortcut-targets-by-id")).is_some());
+        assert!(idx.find_path(&at(&name, r".Encrypted")).is_none(), "the drive's internal copy is not indexed");
+        assert!(idx.find_path(&at(&name, r".Encrypted\Docs")).is_none());
+        assert!(idx.find_path(&at(&name, r"Docs\.Encrypted")).is_some(), "only the one at the root");
+        assert!(idx.find_path(&at(&name, r".shortcut-targets-by-id")).is_some());
     }
 
     #[test]
@@ -647,7 +828,7 @@ mod tests {
         let t = drive_like_tree();
         let name = t.path().to_string_lossy().to_string();
         let idx = scan_walk(t.path(), &name, 4096, false, false, &|_| {}, &AtomicBool::new(false)).unwrap();
-        assert!(idx.find_path(&format!(r"{name}\.Encrypted\Docs")).is_some());
+        assert!(idx.find_path(&at(&name, r".Encrypted\Docs")).is_some());
     }
 
     #[test]
@@ -660,7 +841,7 @@ mod tests {
         let stat = |p: &Path| stat_path(p, 4096);
         let changed = [t.path().join(".Encrypted").join("x"), t.path().join(".encrypted"), t.path().join(".Encrypted").join("n")];
         assert!(!apply_path_changes(&mut idx, t.path(), &changed, &stat, &|p| list_dir_metas(p, 4096), true));
-        assert!(idx.find_path(&format!(r"{name}\.Encrypted")).is_none());
+        assert!(idx.find_path(&at(&name, r".Encrypted")).is_none());
         // A normal drive keeps following it.
         let mut local = scan_walk(t.path(), &name, 4096, false, false, &|_| {}, &AtomicBool::new(false)).unwrap();
         fs::write(t.path().join(".Encrypted").join("y"), b"zz").unwrap();
