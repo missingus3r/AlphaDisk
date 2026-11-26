@@ -1,0 +1,24 @@
+{
+  "name": "alphadisk",
+  "private": true,
+  "version": "0.1.1",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "2.12.5",
+    "solid-js": "1.9.19"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.12.5",
+    "typescript": "7.0.2",
+    "vite": "8.3.8",
+    "vite-plugin-solid": "2.11.16",
+    "vitest": "5.1.0"
+  }
+}

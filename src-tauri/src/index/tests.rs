@@ -1,0 +1,255 @@
+use super::*;
+use crate::model::Category;
+use crate::testutil::fake_index;
+
+fn two_files() -> Index {
+    fake_index(&[("C:\\a\\x.mp4", 4096, 1), ("C:\\a\\b\\y.png", 8192, 2)])
+}
+
+#[test]
+fn location_rules_override_extension() {
+    let cases = [
+        ("C:\\Windows\\System32\\a.dll", Category::System),
+        ("C:\\hiberfil.sys", Category::System),
+        ("C:\\Program Files\\X\\intro.mp4", Category::Apps),
+        ("C:\\Users\\usuario\\AppData\\Roaming\\X\\clip.mp4", Category::AppData),
+        ("C:\\Users\\usuario\\AppData\\Local\\X\\m.gguf", Category::Models),
+        ("C:\\Users\\usuario\\.ollama\\models\\blobs\\sha256-1", Category::Models),
+        ("C:\\Users\\usuario\\Desktop\\p\\node_modules\\a.png", Category::Dev),
+        ("C:\\Users\\usuario\\Desktop\\video.mp4", Category::Video),
+        ("C:\\Users\\usuario\\Desktop\\x.exe", Category::Apps),
+    ];
+    let files: Vec<(&str, u64, i64)> = cases.iter().map(|(p, _)| (*p, 10, 0)).collect();
+    let idx = fake_index(&files);
+    for (p, c) in cases {
+        let id = idx.find_path(p).unwrap_or_else(|| panic!("missing {p}"));
+        assert_eq!(idx.category(id), c, "{p}");
+    }
+}
+
+#[test]
+fn aggregates_sum_subtree_and_categories() {
+    let idx = two_files();
+    let a = idx.find_path("C:\\a").unwrap();
+    for d in [a, ROOT] {
+        let t = idx.subtree(d);
+        assert_eq!((t.alloc, t.files, t.by_cat[0], t.by_cat[1]), (12288, 2, 4096, 8192));
+    }
+    let b = idx.find_path("C:\\a\\b").unwrap();
+    assert_eq!(idx.subtree(b).alloc, 8192);
+}
+
+#[test]
+fn live_updates_keep_aggregates() {
+    let mut idx = two_files();
+    let a = idx.find_path("C:\\a").unwrap();
+    let x = idx.find_path("C:\\a\\x.mp4").unwrap();
+    let y = idx.find_path("C:\\a\\b\\y.png").unwrap();
+    let before = idx.change_count();
+    let z = idx.insert(NewEntry { parent: a, name: "z.pdf", size: 4096, alloc: 4096, mtime: 3, flags: Flags(0) });
+    assert_eq!(idx.subtree(a).alloc, 16384);
+    assert_eq!(idx.category(z), Category::Docs);
+    idx.update_size(z, 100, 8192, 4);
+    assert_eq!(idx.subtree(a).alloc, 20480);
+    assert_eq!(idx.subtree(a).size, 4096 + 8192 + 100);
+    idx.remove(y);
+    assert_eq!(idx.subtree(a).alloc, 12288);
+    idx.rename(x, ROOT, "x.mp4");
+    assert_eq!(idx.subtree(a).alloc, 8192);
+    assert_eq!(idx.subtree(ROOT).alloc, 12288);
+    assert_eq!(idx.path(x), "C:\\x.mp4");
+    assert!(idx.children(ROOT).contains(&x) && !idx.children(a).contains(&x));
+    assert_eq!(idx.change_count(), before + 4);
+}
+
+#[test]
+fn rename_dir_recomputes_location_categories() {
+    let mut idx = fake_index(&[("C:\\d\\p.mp4", 100, 0), ("C:\\Program Files\\k.txt", 5, 0)]);
+    let d = idx.find_path("C:\\d").unwrap();
+    let pf = idx.find_path("C:\\Program Files").unwrap();
+    idx.rename(d, pf, "d");
+    let p = idx.find_path("C:\\program files\\d\\p.mp4").unwrap();
+    assert_eq!(idx.category(p), Category::Apps);
+    assert_eq!(idx.subtree(pf).by_cat[Category::Apps as usize], 105); // k.txt is Apps by location too
+    assert_eq!(idx.subtree(ROOT).alloc, 105);
+}
+
+#[test]
+fn remove_dir_removes_subtree() {
+    let mut idx = two_files();
+    let a = idx.find_path("C:\\a").unwrap();
+    let ids: Vec<_> = ["C:\\a\\x.mp4", "C:\\a\\b", "C:\\a\\b\\y.png"].iter().map(|p| idx.find_path(p).unwrap()).collect();
+    idx.remove(a);
+    assert!(!idx.is_live(a));
+    for id in ids {
+        assert!(!idx.is_live(id));
+    }
+    assert_eq!(idx.subtree(ROOT).alloc, 0);
+    assert_eq!(idx.find_path("C:\\a\\x.mp4"), None);
+}
+
+#[test]
+fn hardlink_secondary_counts_once() {
+    let mut idx = Index::new("C:");
+    idx.add(NewEntry { parent: ROOT, name: "one.bin", size: 4096, alloc: 4096, mtime: 0, flags: Flags(0) });
+    let two = idx.add(NewEntry { parent: ROOT, name: "two.bin", size: 4096, alloc: 4096, mtime: 0, flags: Flags(Flags::LINK_SECONDARY) });
+    idx.finalize();
+    assert_eq!(idx.subtree(ROOT).alloc, 4096);
+    assert_eq!(idx.subtree(ROOT).files, 1);
+    assert_eq!(idx.len(), 3); // root + both links
+    idx.remove(two);
+    assert_eq!(idx.subtree(ROOT).alloc, 4096);
+}
+
+#[test]
+fn leading_link_can_move_to_another_name() {
+    let mut idx = Index::new("C:");
+    let d = idx.add(NewEntry { parent: ROOT, name: "d", size: 0, alloc: 0, mtime: 0, flags: Flags(Flags::DIR) });
+    let one = idx.add(NewEntry { parent: ROOT, name: "one.mp4", size: 100, alloc: 4096, mtime: 0, flags: Flags(0) });
+    let two = idx.add(NewEntry { parent: d, name: "two.mp4", size: 100, alloc: 4096, mtime: 0, flags: Flags(Flags::LINK_SECONDARY) });
+    idx.finalize();
+    let before = idx.change_count();
+    idx.set_link_secondary(one, true);
+    idx.set_link_secondary(two, false);
+    assert!(idx.flags(one).has(Flags::LINK_SECONDARY) && !idx.flags(two).has(Flags::LINK_SECONDARY));
+    let t = idx.subtree(d);
+    assert_eq!((t.files, t.alloc, t.size, t.by_cat[Category::Video as usize]), (1, 4096, 100, 4096));
+    assert_eq!((idx.subtree(ROOT).files, idx.subtree(ROOT).alloc), (1, 4096));
+    assert_eq!(idx.change_count(), before + 2);
+    // Already so, a folder, a deleted entry or an unknown id: nothing happens.
+    idx.set_link_secondary(two, false);
+    idx.set_link_secondary(d, true);
+    idx.set_link_secondary(99, false);
+    idx.remove(one);
+    idx.set_link_secondary(one, false);
+    assert_eq!((idx.subtree(ROOT).files, idx.subtree(ROOT).alloc, idx.change_count()), (1, 4096, before + 3));
+    assert!(!idx.flags(d).has(Flags::LINK_SECONDARY));
+    // Attributes: only hidden, system and reparse change.
+    idx.set_attributes(two, Flags::HIDDEN | Flags::SYSTEM | Flags::DIR | Flags::DELETED);
+    assert_eq!(idx.flags(two).0, Flags::HIDDEN | Flags::SYSTEM);
+    idx.set_attributes(two, Flags::REPARSE);
+    assert_eq!(idx.flags(two).0, Flags::REPARSE);
+    assert!(idx.is_live(two) && !idx.is_dir(two));
+}
+
+#[test]
+fn path_and_find_path() {
+    let idx = two_files();
+    let y = idx.find_path("C:\\a\\b\\y.png").unwrap();
+    assert_eq!(idx.path(y), "C:\\a\\b\\y.png");
+    assert_eq!(idx.find_path("c:\\A\\B\\Y.PNG"), Some(y));
+    assert_eq!(idx.find_path("C:\\a\\b\\"), idx.find_path("C:\\a\\b"));
+    assert_eq!(idx.find_path("C:"), Some(ROOT));
+    assert_eq!(idx.find_path("C:\\nope"), None);
+    assert_eq!(idx.ext(y), "png");
+}
+
+#[test]
+fn root_may_be_a_real_path() {
+    let mut idx = Index::new("C:\\Users\\x\\Temp\\abc");
+    let d = idx.add(NewEntry { parent: ROOT, name: "AppData", size: 0, alloc: 0, mtime: 0, flags: Flags(Flags::DIR) });
+    let f = idx.add(NewEntry { parent: d, name: "F.TXT", size: 1, alloc: 1, mtime: 0, flags: Flags(0) });
+    idx.finalize();
+    assert_eq!(idx.path(f), "C:\\Users\\x\\Temp\\abc\\AppData\\F.TXT");
+    assert_eq!(idx.find_path("c:\\users\\x\\temp\\abc\\appdata\\f.txt"), Some(f));
+    // Location rules are relative to the root, so the root's own segments do not count.
+    assert_eq!(idx.category(f), Category::AppData);
+    let mut plain = Index::new("C:\\Users\\x\\AppData\\Local\\Temp\\abc");
+    let g = plain.add(NewEntry { parent: ROOT, name: "v.mp4", size: 1, alloc: 1, mtime: 0, flags: Flags(0) });
+    plain.finalize();
+    assert_eq!(plain.category(g), Category::Video);
+}
+
+#[test]
+fn record_map_tracks_entries_and_links() {
+    let file = |name, flags| NewEntry { parent: ROOT, name, size: 10, alloc: 4096, mtime: 0, flags: Flags(flags) };
+    let mut idx = Index::new("C:");
+    let a = idx.add(file("a.txt", 0));
+    let b = idx.add(file("b.txt", Flags::LINK_SECONDARY));
+    let d = idx.add(NewEntry { parent: ROOT, name: "d", size: 0, alloc: 0, mtime: 0, flags: Flags(Flags::DIR) });
+    idx.set_record(a, 40);
+    idx.set_record(b, 40);
+    idx.set_record(d, 7);
+    idx.set_record(ROOT, 5);
+    idx.finalize();
+    assert_eq!(idx.entries_for_record(40), vec![a, b], "primary first, then the other links");
+    assert_eq!(idx.entries_for_record(7), vec![d]);
+    assert_eq!(idx.entries_for_record(5), vec![ROOT]);
+    assert!(idx.entries_for_record(8).is_empty());
+    assert!(idx.entries_for_record(1 << 40).is_empty());
+    assert_eq!((idx.record_of(a), idx.record_of(b), idx.record_of(d), idx.record_of(ROOT)), (Some(40), Some(40), Some(7), Some(5)));
+    assert_eq!(idx.record_of(999), None);
+    // The same pair twice changes nothing.
+    idx.set_record(b, 40);
+    assert_eq!(idx.entries_for_record(40), vec![a, b]);
+    // Removed entries drop out and the next live link leads.
+    idx.remove(a);
+    assert_eq!(idx.entries_for_record(40), vec![b]);
+    let c = idx.insert(file("c.txt", Flags::LINK_SECONDARY));
+    assert_eq!(idx.record_of(c), None);
+    idx.set_record(c, 40);
+    assert_eq!(idx.entries_for_record(40), vec![b, c]);
+    // An entry moved to another record leaves its old one.
+    idx.set_record(b, 41);
+    assert_eq!((idx.entries_for_record(40), idx.entries_for_record(41)), (vec![c], vec![b]));
+    assert_eq!(idx.record_of(b), Some(41));
+    // Record numbers past u32 cannot be stored: ignored. Unknown entry ids too.
+    idx.set_record(c, u64::MAX);
+    idx.set_record(12345, 3);
+    assert_eq!((idx.record_of(c), idx.record_of(12345)), (Some(40), None));
+    assert!(idx.entries_for_record(3).is_empty());
+    // The map is dense by record number and counted in the heap.
+    let before = idx.heap_bytes();
+    idx.set_record(c, 1_000_000);
+    assert!(idx.heap_bytes() >= before + 3_900_000, "{before} -> {}", idx.heap_bytes());
+    assert_eq!(idx.entries_for_record(1_000_000), vec![c]);
+    // A walk-mode index has no records.
+    let w = two_files();
+    assert_eq!(w.record_of(1), None);
+    assert!(w.entries_for_record(0).is_empty());
+}
+
+#[test]
+#[ignore]
+fn heap_under_150mb_for_1_5m_entries() {
+    let mut idx = Index::new("C:");
+    let mut dir = ROOT;
+    for i in 0..1_500_000u32 {
+        if i % 10 == 0 {
+            dir = idx.add(NewEntry { parent: ROOT, name: &format!("folder_{i:08}"), size: 0, alloc: 0, mtime: 0, flags: Flags(Flags::DIR) });
+        }
+        idx.add(NewEntry { parent: dir, name: &format!("file_{i:08}_ab.dat"), size: 5, alloc: 4096, mtime: 1, flags: Flags(0) });
+    }
+    idx.finalize();
+    let mb = idx.heap_bytes() / (1024 * 1024);
+    println!("heap = {mb} MB");
+    assert!(idx.heap_bytes() < 150 * 1024 * 1024);
+}
+
+#[test]
+fn a_live_change_does_not_double_the_index() {
+    // After a pass the columns are exactly as long as the index; the first file created afterwards must not
+    // make every column (hundreds of MB on a real disk) twice as long.
+    let mut idx = Index::new("C:");
+    let mut dir = ROOT;
+    for i in 0..60_000u32 {
+        if i % 6 == 0 {
+            dir = idx.add(NewEntry { parent: ROOT, name: &format!("Carpeta {i}"), size: 0, alloc: 0, mtime: 0, flags: Flags(Flags::DIR) });
+        }
+        idx.add(NewEntry { parent: dir, name: &format!("Archivo {i}.TXT"), size: 10, alloc: 4096, mtime: 0, flags: Flags(0) });
+    }
+    idx.finalize();
+    let before = idx.heap_bytes();
+    let live = idx.insert(NewEntry { parent: dir, name: "Nuevo.TXT", size: 1, alloc: 4096, mtime: 0, flags: Flags(0) });
+    idx.insert(NewEntry { parent: ROOT, name: "Nueva carpeta", size: 0, alloc: 0, mtime: 0, flags: Flags(Flags::DIR) });
+    let after = idx.heap_bytes();
+    assert!(after < before + before / 10, "{before} -> {after} bytes");
+    assert_eq!(idx.name(live), "Nuevo.TXT");
+    assert_eq!(idx.name_lower(live), "nuevo.txt");
+    // Many more still work (the columns keep growing, a little at a time).
+    for i in 0..5_000 {
+        idx.insert(NewEntry { parent: dir, name: &format!("Otro {i}.bin"), size: 1, alloc: 4096, mtime: 0, flags: Flags(0) });
+    }
+    assert_eq!(idx.children(dir).len(), 6 + 5_001);
+    assert!(idx.heap_bytes() < before + before / 5, "{before} -> {} bytes", idx.heap_bytes());
+}

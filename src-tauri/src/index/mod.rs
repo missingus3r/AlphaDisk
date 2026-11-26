@@ -1,0 +1,1198 @@
+//! In-memory file index (struct of arrays). Entries are never reused: removals are tombstones.
+//!
+//! Names live in one UTF-8 arena; the lowercase form is appended only when it differs from the
+//! original, otherwise it shares the same bytes. Children are a CSR built by `finalize`, plus a map
+//! for entries inserted afterwards. Totals are kept per folder in a dense vector.
+use crate::categories::{classify_ext, location_category, MODEL_EXTS};
+use crate::model::{Category, CATEGORY_COUNT};
+use std::collections::{HashMap, HashSet};
+use std::io::{self, Read, Write};
+
+pub type EntryId = u32;
+/// Volume root. Its name is the root name (`"C:"`, or the root path in tests/walks).
+pub const ROOT: EntryId = 0;
+
+const NO_DIR: u32 = u32::MAX;
+/// No entry / no record in the MFT record map.
+const NO_LINK: u32 = u32::MAX;
+const MAX_DEPTH: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Flags(pub u8);
+
+impl Flags {
+    pub const DIR: u8 = 1;
+    pub const HIDDEN: u8 = 2;
+    pub const SYSTEM: u8 = 4;
+    pub const REPARSE: u8 = 8;
+    pub const DELETED: u8 = 16;
+    pub const LINK_SECONDARY: u8 = 32;
+    pub const NO_ACCESS: u8 = 64;
+
+    pub fn has(self, bit: u8) -> bool {
+        self.0 & bit != 0
+    }
+}
+
+pub struct NewEntry<'a> {
+    pub parent: EntryId,
+    pub name: &'a str,
+    pub size: u64,
+    pub alloc: u64,
+    pub mtime: i64,
+    pub flags: Flags,
+}
+
+/// Totals of a folder's subtree (files only; secondary hard links are not counted).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct DirTotals {
+    pub alloc: u64,
+    pub size: u64,
+    pub files: u64,
+    /// Allocated bytes per category.
+    pub by_cat: [u64; CATEGORY_COUNT],
+}
+
+impl DirTotals {
+    fn add(&mut self, o: &DirTotals) {
+        self.alloc = self.alloc.saturating_add(o.alloc);
+        self.size = self.size.saturating_add(o.size);
+        self.files = self.files.saturating_add(o.files);
+        for i in 0..CATEGORY_COUNT {
+            self.by_cat[i] = self.by_cat[i].saturating_add(o.by_cat[i]);
+        }
+    }
+    fn sub(&mut self, o: &DirTotals) {
+        self.alloc = self.alloc.saturating_sub(o.alloc);
+        self.size = self.size.saturating_sub(o.size);
+        self.files = self.files.saturating_sub(o.files);
+        for i in 0..CATEGORY_COUNT {
+            self.by_cat[i] = self.by_cat[i].saturating_sub(o.by_cat[i]);
+        }
+    }
+    fn of_file(size: u64, alloc: u64, cat: Category) -> DirTotals {
+        let mut t = DirTotals { alloc, size, files: 1, by_cat: [0; CATEGORY_COUNT] };
+        t.by_cat[cat as usize] = alloc;
+        t
+    }
+}
+
+/// Progress counters of a scan in flight.
+#[derive(Clone, Debug, Default)]
+pub struct ScanProgress {
+    pub files: u64,
+    pub bytes: u64,
+    pub by_cat: [u64; CATEGORY_COUNT],
+}
+
+pub struct Index {
+    root_name: String,
+    parent: Vec<u32>,
+    size: Vec<u64>,
+    alloc: Vec<u64>,
+    mtime: Vec<i64>,
+    flags: Vec<u8>,
+    cat: Vec<u8>,
+    name_off: Vec<u32>,
+    name_len: Vec<u16>,
+    low_off: Vec<u32>,
+    low_len: Vec<u16>,
+    /// Ordinal into `totals` for folders, `NO_DIR` for files.
+    dir_ord: Vec<u32>,
+    totals: Vec<DirTotals>,
+    arena: String,
+    /// CSR children built by `finalize` (covers ids < `csr_n`).
+    csr_n: usize,
+    csr_start: Vec<u32>,
+    csr_list: Vec<u32>,
+    /// Children added after the last `finalize`, or moved by `rename`.
+    extra: HashMap<EntryId, Vec<EntryId>>,
+    change: u64,
+    /// MFT mode only (empty in walk mode). MFT record → its first (primary) entry, `NO_LINK` when none;
+    /// dense, indexed by record number.
+    rec_first: Vec<u32>,
+    /// MFT record → its other entries (further hard links), for the few records that have more than one.
+    rec_more: HashMap<u32, Vec<EntryId>>,
+    /// Entry → MFT record, `NO_LINK` when none; dense, indexed by entry id.
+    entry_rec: Vec<u32>,
+}
+
+fn clamp_len(s: &str) -> &str {
+    if s.len() <= u16::MAX as usize {
+        return s;
+    }
+    let mut end = u16::MAX as usize;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Makes room for `extra` more items in a column. A bulk load lets `Vec` double (amortized); a finalized index
+/// (`live`: its columns were trimmed to fit) grows by about 1/64 instead. Doubling would commit hundreds of MB
+/// that are never used for the first file created after a pass (the page file is off on this machine, so
+/// committed memory is what runs out).
+fn room<T>(v: &mut Vec<T>, extra: usize, live: bool) {
+    if live && v.capacity() - v.len() < extra {
+        v.reserve_exact((v.len() / 64).max(extra).max(256));
+    }
+}
+
+/// `room` for the name arena.
+fn room_str(s: &mut String, extra: usize, live: bool) {
+    if live && s.capacity() - s.len() < extra {
+        s.reserve_exact((s.len() / 64).max(extra).max(4096));
+    }
+}
+
+/// Where a name sits in the arena: the original and the lowercase form (the same bytes when they match).
+struct NameAt {
+    off: u32,
+    len: u16,
+    low_off: u32,
+    low_len: u16,
+}
+
+/// Appends `name` (clamped to `u16::MAX` bytes) and, when it differs, its lowercase form (`to_lowercase`,
+/// with a byte-wise path for ASCII names).
+fn append_name(arena: &mut String, name: &str) -> NameAt {
+    let name = clamp_len(name);
+    let off = arena.len() as u32;
+    let len = name.len() as u16;
+    arena.push_str(name);
+    let same = NameAt { off, len, low_off: off, low_len: len };
+    if name.is_ascii() {
+        if !name.bytes().any(|b| b.is_ascii_uppercase()) {
+            return same;
+        }
+        let lo = arena.len();
+        arena.push_str(name);
+        arena[lo..].make_ascii_lowercase();
+        return NameAt { off, len, low_off: lo as u32, low_len: len };
+    }
+    let lower = name.to_lowercase();
+    if lower == name {
+        return same;
+    }
+    let l = clamp_len(&lower);
+    let lo = arena.len() as u32;
+    arena.push_str(l);
+    NameAt { off, len, low_off: lo, low_len: l.len() as u16 }
+}
+
+// ---- snapshot encoding (`write_to` / `read_from`) ----
+
+/// Bytes moved per write or read call while encoding or decoding a column.
+const IO_CHUNK: usize = 1 << 20;
+/// Longest root name accepted when reading.
+const MAX_ROOT_NAME: u32 = 32 << 10;
+
+fn bad_data(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("saved index: {msg}"))
+}
+
+/// Writes one fixed-size value per item, in chunks.
+fn put_col<const N: usize>(w: &mut impl Write, buf: &mut Vec<u8>, items: impl Iterator<Item = [u8; N]>) -> io::Result<()> {
+    buf.clear();
+    for v in items {
+        buf.extend_from_slice(&v);
+        if buf.len() >= IO_CHUNK {
+            w.write_all(buf)?;
+            buf.clear();
+        }
+    }
+    w.write_all(buf)?;
+    buf.clear();
+    Ok(())
+}
+
+/// Reads `n` fixed-size values, in chunks. The vector is reserved up front, failing cleanly (not aborting)
+/// when `n` is more than memory allows.
+fn get_col<T, const N: usize>(r: &mut impl Read, n: usize, f: impl Fn([u8; N]) -> T) -> io::Result<Vec<T>> {
+    let mut out: Vec<T> = Vec::new();
+    out.try_reserve_exact(n).map_err(|_| bad_data("column too large"))?;
+    let mut buf = vec![0u8; (IO_CHUNK / N) * N];
+    let mut left = n;
+    while left > 0 {
+        let k = left.min(buf.len() / N);
+        let bytes = &mut buf[..k * N];
+        r.read_exact(bytes)?;
+        out.extend(bytes.chunks_exact(N).map(|c| {
+            let mut a = [0u8; N];
+            a.copy_from_slice(c);
+            f(a)
+        }));
+        left -= k;
+    }
+    Ok(out)
+}
+
+fn get_u8(r: &mut impl Read) -> io::Result<u8> {
+    let mut b = [0u8; 1];
+    r.read_exact(&mut b)?;
+    Ok(b[0])
+}
+
+fn get_u32(r: &mut impl Read) -> io::Result<u32> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b)?;
+    Ok(u32::from_le_bytes(b))
+}
+
+fn get_u64(r: &mut impl Read) -> io::Result<u64> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b)?;
+    Ok(u64::from_le_bytes(b))
+}
+
+impl Index {
+    pub fn new(root_name: &str) -> Self {
+        let mut idx = Index {
+            root_name: root_name.trim_end_matches(['\\', '/']).to_string(),
+            parent: vec![],
+            size: vec![],
+            alloc: vec![],
+            mtime: vec![],
+            flags: vec![],
+            cat: vec![],
+            name_off: vec![],
+            name_len: vec![],
+            low_off: vec![],
+            low_len: vec![],
+            dir_ord: vec![],
+            totals: vec![],
+            arena: String::new(),
+            csr_n: 0,
+            csr_start: vec![],
+            csr_list: vec![],
+            extra: HashMap::new(),
+            change: 0,
+            rec_first: vec![],
+            rec_more: HashMap::new(),
+            entry_rec: vec![],
+        };
+        let root = idx.root_name.clone();
+        idx.push(ROOT, &root, 0, 0, 0, Flags(Flags::DIR));
+        idx
+    }
+
+    fn push(&mut self, parent: EntryId, name: &str, size: u64, alloc: u64, mtime: i64, flags: Flags) -> EntryId {
+        let id = self.parent.len() as EntryId;
+        // Finalized (`csr_n` set): a live change, so the columns grow a little at a time.
+        let live = self.csr_n > 0;
+        room_str(&mut self.arena, 2 * name.len().min(u16::MAX as usize) + 8, live);
+        room(&mut self.parent, 1, live);
+        room(&mut self.size, 1, live);
+        room(&mut self.alloc, 1, live);
+        room(&mut self.mtime, 1, live);
+        room(&mut self.flags, 1, live);
+        room(&mut self.cat, 1, live);
+        room(&mut self.name_off, 1, live);
+        room(&mut self.name_len, 1, live);
+        room(&mut self.low_off, 1, live);
+        room(&mut self.low_len, 1, live);
+        room(&mut self.dir_ord, 1, live);
+        if flags.has(Flags::DIR) {
+            room(&mut self.totals, 1, live);
+        }
+        let at = append_name(&mut self.arena, name);
+        self.parent.push(parent);
+        self.size.push(size);
+        self.alloc.push(alloc);
+        self.mtime.push(mtime);
+        self.flags.push(flags.0);
+        self.cat.push(Category::Other as u8);
+        self.name_off.push(at.off);
+        self.name_len.push(at.len);
+        self.low_off.push(at.low_off);
+        self.low_len.push(at.low_len);
+        if flags.has(Flags::DIR) {
+            self.dir_ord.push(self.totals.len() as u32);
+            self.totals.push(DirTotals::default());
+        } else {
+            self.dir_ord.push(NO_DIR);
+        }
+        id
+    }
+
+    /// Bulk load: no totals and no categories until `finalize`.
+    pub fn add(&mut self, e: NewEntry) -> EntryId {
+        self.push(e.parent, e.name, e.size, e.alloc, e.mtime, e.flags)
+    }
+
+    /// Builds children, categories (2 passes: folder locations, then files) and totals.
+    pub fn finalize(&mut self) {
+        self.build_children();
+        self.classify();
+        self.sum_totals();
+        self.shrink();
+    }
+
+    /// CSR of the live children of every entry; drops the children added since the last build.
+    fn build_children(&mut self) {
+        let n = self.parent.len();
+        let mut start = vec![0u32; n + 1];
+        for id in 1..n {
+            if self.is_live(id as u32) {
+                start[self.parent[id] as usize + 1] += 1;
+            }
+        }
+        for i in 0..n {
+            start[i + 1] += start[i];
+        }
+        let mut fill = start.clone();
+        let mut list = vec![0u32; start[n] as usize];
+        for id in 1..n {
+            if self.is_live(id as u32) {
+                let p = self.parent[id] as usize;
+                list[fill[p] as usize] = id as u32;
+                fill[p] += 1;
+            }
+        }
+        self.csr_start = start;
+        self.csr_list = list;
+        self.csr_n = n;
+        self.extra.clear();
+    }
+
+    /// Categories of every live entry: the location of each folder, then each file by its folder and name.
+    fn classify(&mut self) {
+        let n = self.parent.len();
+        let mut loc: Vec<Option<Category>> = vec![None; self.totals.len()];
+        for id in 0..n as u32 {
+            let o = self.dir_ord[id as usize];
+            if o != NO_DIR && self.is_live(id) {
+                let l = self.dir_loc(id);
+                loc[o as usize] = l;
+                self.cat[id as usize] = l.unwrap_or(Category::Other) as u8;
+            }
+        }
+        for id in 1..n as u32 {
+            let i = id as usize;
+            if self.dir_ord[i] != NO_DIR || !self.is_live(id) {
+                continue;
+            }
+            let po = self.dir_ord[self.parent[i] as usize];
+            let dl = if po == NO_DIR { None } else { loc[po as usize] };
+            self.cat[i] = self.file_category(id, dl) as u8;
+        }
+    }
+
+    /// Folder totals from the files (their sizes and categories) and the children built by `build_children`.
+    fn sum_totals(&mut self) {
+        let n = self.parent.len();
+        for t in self.totals.iter_mut() {
+            *t = DirTotals::default();
+        }
+        for id in 1..n as u32 {
+            let i = id as usize;
+            if self.dir_ord[i] != NO_DIR || !self.is_live(id) || Flags(self.flags[i]).has(Flags::LINK_SECONDARY) {
+                continue;
+            }
+            let po = self.dir_ord[self.parent[i] as usize];
+            if po != NO_DIR {
+                let t = DirTotals::of_file(self.size[i], self.alloc[i], Category::from_u8(self.cat[i]));
+                self.totals[po as usize].add(&t);
+            }
+        }
+        // Totals bottom-up: BFS order from the root, then reverse.
+        let mut order = vec![ROOT];
+        let mut i = 0;
+        while i < order.len() {
+            let d = order[i];
+            i += 1;
+            let (s, e) = (self.csr_start[d as usize] as usize, self.csr_start[d as usize + 1] as usize);
+            for k in s..e {
+                let c = self.csr_list[k];
+                if self.dir_ord[c as usize] != NO_DIR {
+                    order.push(c);
+                }
+            }
+        }
+        for &d in order.iter().skip(1).rev() {
+            let t = self.totals[self.dir_ord[d as usize] as usize].clone();
+            let po = self.dir_ord[self.parent[d as usize] as usize];
+            if po != NO_DIR {
+                self.totals[po as usize].add(&t);
+            }
+        }
+    }
+
+    fn shrink(&mut self) {
+        self.parent.shrink_to_fit();
+        self.size.shrink_to_fit();
+        self.alloc.shrink_to_fit();
+        self.mtime.shrink_to_fit();
+        self.flags.shrink_to_fit();
+        self.cat.shrink_to_fit();
+        self.name_off.shrink_to_fit();
+        self.name_len.shrink_to_fit();
+        self.low_off.shrink_to_fit();
+        self.low_len.shrink_to_fit();
+        self.dir_ord.shrink_to_fit();
+        self.totals.shrink_to_fit();
+        self.arena.shrink_to_fit();
+        self.rec_first.shrink_to_fit();
+        self.entry_rec.shrink_to_fit();
+    }
+
+    // ---- classification helpers ----
+
+    /// Location category of a folder (from its path relative to the root).
+    fn dir_loc(&self, dir: EntryId) -> Option<Category> {
+        let mut segs: Vec<&str> = Vec::new();
+        let mut cur = dir;
+        while cur != ROOT && segs.len() < MAX_DEPTH {
+            segs.push(self.name_lower(cur));
+            cur = self.parent[cur as usize];
+        }
+        segs.reverse();
+        location_category(&segs)
+    }
+
+    fn file_category(&self, id: EntryId, dir_loc: Option<Category>) -> Category {
+        let low = self.name_lower(id);
+        let loc = if self.parent[id as usize] == ROOT { location_category(&[low]) } else { dir_loc };
+        if loc == Some(Category::System) {
+            return Category::System;
+        }
+        let ext = ext_of(low);
+        if MODEL_EXTS.contains(&ext) {
+            return Category::Models;
+        }
+        loc.unwrap_or_else(|| classify_ext(ext))
+    }
+
+    // ---- live mutations ----
+
+    fn apply_up(&mut self, from_dir: EntryId, d: &DirTotals, add: bool) {
+        let mut cur = from_dir;
+        for _ in 0..MAX_DEPTH {
+            let o = self.dir_ord[cur as usize];
+            if o != NO_DIR {
+                if add {
+                    self.totals[o as usize].add(d);
+                } else {
+                    self.totals[o as usize].sub(d);
+                }
+            }
+            if cur == ROOT {
+                break;
+            }
+            cur = self.parent[cur as usize];
+        }
+    }
+
+    /// Live insert: classifies and keeps totals of every ancestor.
+    pub fn insert(&mut self, e: NewEntry) -> EntryId {
+        let id = self.push(e.parent, e.name, e.size, e.alloc, e.mtime, e.flags);
+        self.extra.entry(e.parent).or_default().push(id);
+        let c = if e.flags.has(Flags::DIR) {
+            self.dir_loc(id).unwrap_or(Category::Other)
+        } else {
+            let dl = self.dir_loc(e.parent);
+            self.file_category(id, dl)
+        };
+        self.cat[id as usize] = c as u8;
+        if !e.flags.has(Flags::DIR) && !e.flags.has(Flags::LINK_SECONDARY) {
+            self.apply_up(e.parent, &DirTotals::of_file(e.size, e.alloc, c), true);
+        }
+        self.change += 1;
+        id
+    }
+
+    /// Marks the entry (and its subtree) as deleted and subtracts it from the ancestors.
+    pub fn remove(&mut self, id: EntryId) {
+        if id == ROOT || (id as usize) >= self.parent.len() || !self.is_live(id) {
+            return;
+        }
+        let i = id as usize;
+        let parent = self.parent[i];
+        if self.dir_ord[i] == NO_DIR {
+            if !self.flags(id).has(Flags::LINK_SECONDARY) {
+                let t = DirTotals::of_file(self.size[i], self.alloc[i], Category::from_u8(self.cat[i]));
+                self.apply_up(parent, &t, false);
+            }
+            self.flags[i] |= Flags::DELETED;
+        } else {
+            let t = self.totals[self.dir_ord[i] as usize].clone();
+            self.apply_up(parent, &t, false);
+            let mut stack = vec![id];
+            while let Some(d) = stack.pop() {
+                stack.extend(self.children(d));
+                self.flags[d as usize] |= Flags::DELETED;
+                let o = self.dir_ord[d as usize];
+                if o != NO_DIR {
+                    self.totals[o as usize] = DirTotals::default();
+                }
+            }
+        }
+        self.change += 1;
+    }
+
+    pub fn update_size(&mut self, id: EntryId, size: u64, alloc: u64, mtime: i64) {
+        if (id as usize) >= self.parent.len() || !self.is_live(id) {
+            return;
+        }
+        let i = id as usize;
+        if self.dir_ord[i] == NO_DIR && !self.flags(id).has(Flags::LINK_SECONDARY) {
+            let c = Category::from_u8(self.cat[i]);
+            let parent = self.parent[i];
+            self.apply_up(parent, &DirTotals::of_file(self.size[i], self.alloc[i], c), false);
+            self.apply_up(parent, &DirTotals::of_file(size, alloc, c), true);
+        }
+        if self.dir_ord[i] == NO_DIR {
+            self.size[i] = size;
+            self.alloc[i] = alloc;
+        }
+        self.mtime[i] = mtime;
+        self.change += 1;
+    }
+
+    /// Renames and/or moves an entry; categories and totals follow.
+    pub fn rename(&mut self, id: EntryId, new_parent: EntryId, new_name: &str) {
+        if id == ROOT || (id as usize) >= self.parent.len() || !self.is_live(id) || !self.is_live(new_parent) {
+            return;
+        }
+        if self.is_ancestor(id, new_parent) {
+            return; // would move a folder into itself
+        }
+        let i = id as usize;
+        let old_parent = self.parent[i];
+        let is_dir = self.dir_ord[i] != NO_DIR;
+        let counted = !self.flags(id).has(Flags::LINK_SECONDARY);
+        // Detach the old contribution.
+        let moved_totals = if is_dir {
+            Some(self.totals[self.dir_ord[i] as usize].clone())
+        } else if counted {
+            Some(DirTotals::of_file(self.size[i], self.alloc[i], Category::from_u8(self.cat[i])))
+        } else {
+            None
+        };
+        if let Some(t) = &moved_totals {
+            self.apply_up(old_parent, t, false);
+        }
+        // New name (appended to the arena; the old bytes stay as garbage until a compaction).
+        let at = append_name(&mut self.arena, new_name);
+        self.name_off[i] = at.off;
+        self.name_len[i] = at.len;
+        self.low_off[i] = at.low_off;
+        self.low_len[i] = at.low_len;
+        if old_parent != new_parent {
+            if let Some(v) = self.extra.get_mut(&old_parent) {
+                v.retain(|&c| c != id);
+            }
+            self.parent[i] = new_parent;
+            self.extra.entry(new_parent).or_default().push(id);
+        }
+        // Reclassify and re-attach.
+        if is_dir {
+            self.recompute_subtree(id);
+            let t = self.totals[self.dir_ord[i] as usize].clone();
+            self.apply_up(new_parent, &t, true);
+        } else {
+            let dl = self.dir_loc(new_parent);
+            let c = self.file_category(id, dl);
+            self.cat[i] = c as u8;
+            if counted {
+                self.apply_up(new_parent, &DirTotals::of_file(self.size[i], self.alloc[i], c), true);
+            }
+        }
+        self.change += 1;
+    }
+
+    /// Re-derives categories and totals of every folder under `top` (inclusive), not touching ancestors.
+    fn recompute_subtree(&mut self, top: EntryId) {
+        let mut dirs = vec![top];
+        let mut k = 0;
+        while k < dirs.len() {
+            let d = dirs[k];
+            k += 1;
+            for c in self.children(d) {
+                if self.dir_ord[c as usize] != NO_DIR {
+                    dirs.push(c);
+                }
+            }
+        }
+        // `dirs` lists every folder after its parent.
+        for &d in &dirs {
+            let l = self.dir_loc(d);
+            self.cat[d as usize] = l.unwrap_or(Category::Other) as u8;
+            self.totals[self.dir_ord[d as usize] as usize] = DirTotals::default();
+            for c in self.children(d) {
+                let ci = c as usize;
+                if self.dir_ord[ci] == NO_DIR {
+                    self.cat[ci] = self.file_category(c, l) as u8;
+                }
+            }
+        }
+        for &d in dirs.iter().rev() {
+            let mut t = DirTotals::default();
+            for c in self.children(d) {
+                let ci = c as usize;
+                if self.dir_ord[ci] == NO_DIR && !Flags(self.flags[ci]).has(Flags::LINK_SECONDARY) {
+                    t.add(&DirTotals::of_file(self.size[ci], self.alloc[ci], Category::from_u8(self.cat[ci])));
+                }
+            }
+            let o = self.dir_ord[d as usize] as usize;
+            self.totals[o].add(&t);
+            if d != top {
+                let sub = self.totals[o].clone();
+                let po = self.dir_ord[self.parent[d as usize] as usize] as usize;
+                self.totals[po].add(&sub);
+            }
+        }
+    }
+
+    /// Sets extra flag bits on an entry (e.g. `NO_ACCESS` discovered while scanning).
+    pub fn add_flags(&mut self, id: EntryId, bits: u8) {
+        if let Some(f) = self.flags.get_mut(id as usize) {
+            *f |= bits;
+        }
+    }
+
+    /// Makes a live file count in its folders' totals (`secondary` false: it is the leading hard link of its
+    /// file) or stop counting (`true`: another name of the file counts).
+    pub fn set_link_secondary(&mut self, id: EntryId, secondary: bool) {
+        if (id as usize) >= self.parent.len() || !self.is_live(id) || self.is_dir(id) || self.flags(id).has(Flags::LINK_SECONDARY) == secondary {
+            return;
+        }
+        let i = id as usize;
+        let t = DirTotals::of_file(self.size[i], self.alloc[i], Category::from_u8(self.cat[i]));
+        self.apply_up(self.parent[i], &t, !secondary);
+        if secondary {
+            self.flags[i] |= Flags::LINK_SECONDARY;
+        } else {
+            self.flags[i] &= !Flags::LINK_SECONDARY;
+        }
+        self.change += 1;
+    }
+
+    /// Replaces the hidden, system and reparse bits of an entry (the attributes NTFS keeps per file).
+    pub fn set_attributes(&mut self, id: EntryId, bits: u8) {
+        const ATTRS: u8 = Flags::HIDDEN | Flags::SYSTEM | Flags::REPARSE;
+        if let Some(f) = self.flags.get_mut(id as usize) {
+            *f = (*f & !ATTRS) | (bits & ATTRS);
+        }
+    }
+
+    // ---- MFT record map ----
+
+    /// Links an entry to its MFT record: a record has one entry per hard link, and the first live one set
+    /// leads. An entry linked to another record before leaves it. Record numbers past `u32` are ignored.
+    pub fn set_record(&mut self, id: EntryId, record: u64) {
+        let Ok(r) = u32::try_from(record) else { return };
+        if r == NO_LINK || id as usize >= self.parent.len() {
+            return;
+        }
+        let i = id as usize;
+        let old = self.entry_rec.get(i).copied().unwrap_or(NO_LINK);
+        if old == r {
+            return;
+        }
+        if old != NO_LINK {
+            self.unlink_record(id, old);
+        }
+        let live = self.csr_n > 0;
+        if self.entry_rec.len() <= i {
+            let more = i + 1 - self.entry_rec.len();
+            room(&mut self.entry_rec, more, live);
+            self.entry_rec.resize(i + 1, NO_LINK);
+        }
+        self.entry_rec[i] = r;
+        let ri = r as usize;
+        if self.rec_first.len() <= ri {
+            let more = ri + 1 - self.rec_first.len();
+            room(&mut self.rec_first, more, live);
+            self.rec_first.resize(ri + 1, NO_LINK);
+        }
+        // A record with no primary has no other links either (`unlink_record` promotes the next one).
+        let first = self.rec_first[ri];
+        if first == NO_LINK {
+            self.rec_first[ri] = id;
+            return;
+        }
+        // Removed links are dropped here; a removed primary gives its place to the oldest live link.
+        let mut more = self.rec_more.remove(&r).unwrap_or_default();
+        more.retain(|&e| self.is_live(e));
+        if self.is_live(first) {
+            more.push(id);
+        } else if more.is_empty() {
+            self.rec_first[ri] = id;
+        } else {
+            self.rec_first[ri] = more.remove(0);
+            more.push(id);
+        }
+        if !more.is_empty() {
+            self.rec_more.insert(r, more);
+        }
+    }
+
+    fn unlink_record(&mut self, id: EntryId, r: u32) {
+        let ri = r as usize;
+        if self.rec_first.get(ri) == Some(&id) {
+            // The next link (if any) becomes the primary.
+            let next = self.rec_more.get_mut(&r).and_then(|m| (!m.is_empty()).then(|| m.remove(0)));
+            self.rec_first[ri] = next.unwrap_or(NO_LINK);
+        }
+        if let Some(m) = self.rec_more.get_mut(&r) {
+            m.retain(|&e| e != id);
+            if m.is_empty() {
+                self.rec_more.remove(&r);
+            }
+        }
+    }
+
+    /// Live entries of an MFT record, the primary link first; empty when unknown.
+    pub fn entries_for_record(&self, record: u64) -> Vec<EntryId> {
+        let Ok(r) = u32::try_from(record) else { return vec![] };
+        let mut out = Vec::new();
+        if let Some(&first) = self.rec_first.get(r as usize) {
+            if first != NO_LINK && self.is_live(first) {
+                out.push(first);
+            }
+        }
+        if let Some(more) = self.rec_more.get(&r) {
+            out.extend(more.iter().copied().filter(|&e| self.is_live(e)));
+        }
+        out
+    }
+
+    /// MFT record of an entry (`None` in walk mode or when never set).
+    pub fn record_of(&self, id: EntryId) -> Option<u64> {
+        self.entry_rec.get(id as usize).filter(|&&r| r != NO_LINK).map(|&r| r as u64)
+    }
+
+    /// First live entry of a record, without allocating (bulk load: every entry is live).
+    fn first_entry_for_record(&self, record: u64) -> Option<EntryId> {
+        let r = u32::try_from(record).ok()?;
+        match self.rec_first.get(r as usize) {
+            Some(&first) if first != NO_LINK && self.is_live(first) => Some(first),
+            _ => self.rec_more.get(&r)?.iter().copied().find(|&e| self.is_live(e)),
+        }
+    }
+
+    // ---- bulk load helpers (MFT reader, before `finalize`) ----
+
+    /// Moves an entry added by `add` under another folder; `finalize` rebuilds children and totals.
+    fn set_parent_bulk(&mut self, id: EntryId, parent: EntryId) {
+        self.parent[id as usize] = parent;
+    }
+
+    /// Adds bytes to an entry added by `add` (extension records carry part of a file's streams).
+    fn add_size_bulk(&mut self, id: EntryId, size: u64, alloc: u64) {
+        let i = id as usize;
+        self.size[i] = self.size[i].saturating_add(size);
+        self.alloc[i] = self.alloc[i].saturating_add(alloc);
+    }
+
+    // ---- queries ----
+
+    /// Number of slots: the root plus every entry ever added (tombstones included).
+    pub fn len(&self) -> usize {
+        self.parent.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.parent.is_empty()
+    }
+    pub fn is_live(&self, id: EntryId) -> bool {
+        self.flags.get(id as usize).is_some_and(|f| f & Flags::DELETED == 0)
+    }
+    /// Counter bumped on every live mutation (insert, remove, update_size, rename).
+    pub fn change_count(&self) -> u64 {
+        self.change
+    }
+    pub fn root_name(&self) -> &str {
+        &self.root_name
+    }
+    pub fn name(&self, id: EntryId) -> &str {
+        let i = id as usize;
+        let o = self.name_off[i] as usize;
+        &self.arena[o..o + self.name_len[i] as usize]
+    }
+    /// Lowercase name (`to_lowercase`).
+    pub fn name_lower(&self, id: EntryId) -> &str {
+        let i = id as usize;
+        let o = self.low_off[i] as usize;
+        &self.arena[o..o + self.low_len[i] as usize]
+    }
+    /// Bytes of the lowercase name, for byte-level scans (search hot loop).
+    pub(crate) fn lower_bytes(&self, id: EntryId) -> &[u8] {
+        let i = id as usize;
+        let o = self.low_off[i] as usize;
+        &self.arena.as_bytes()[o..o + self.low_len[i] as usize]
+    }
+    pub fn parent(&self, id: EntryId) -> EntryId {
+        self.parent[id as usize]
+    }
+    pub fn size(&self, id: EntryId) -> u64 {
+        self.size[id as usize]
+    }
+    pub fn alloc(&self, id: EntryId) -> u64 {
+        self.alloc[id as usize]
+    }
+    pub fn mtime(&self, id: EntryId) -> i64 {
+        self.mtime[id as usize]
+    }
+    pub fn flags(&self, id: EntryId) -> Flags {
+        Flags(self.flags[id as usize])
+    }
+    pub fn is_dir(&self, id: EntryId) -> bool {
+        self.dir_ord[id as usize] != NO_DIR
+    }
+    /// Files: by location/extension. Folders: the category of their location (usually `Other`).
+    pub fn category(&self, id: EntryId) -> Category {
+        Category::from_u8(self.cat[id as usize])
+    }
+    /// Lowercase extension without the dot; empty for folders, dotfiles without extension, or none.
+    pub fn ext(&self, id: EntryId) -> &str {
+        if self.is_dir(id) {
+            return "";
+        }
+        ext_of(self.name_lower(id))
+    }
+
+    /// Root name joined with the names up to the entry, separated by backslashes.
+    pub fn path(&self, id: EntryId) -> String {
+        let mut names: Vec<&str> = Vec::new();
+        let mut cur = id;
+        while cur != ROOT && names.len() < MAX_DEPTH {
+            names.push(self.name(cur));
+            cur = self.parent[cur as usize];
+        }
+        let mut out = String::with_capacity(self.root_name.len() + names.iter().map(|n| n.len() + 1).sum::<usize>());
+        out.push_str(&self.root_name);
+        for n in names.iter().rev() {
+            out.push('\\');
+            out.push_str(n);
+        }
+        out
+    }
+
+    /// Live children of a folder.
+    pub fn children(&self, dir: EntryId) -> Vec<EntryId> {
+        let d = dir as usize;
+        if d >= self.parent.len() || self.dir_ord[d] == NO_DIR {
+            return vec![];
+        }
+        let mut out: Vec<EntryId> = Vec::new();
+        if d < self.csr_n {
+            let (s, e) = (self.csr_start[d] as usize, self.csr_start[d + 1] as usize);
+            out.extend(self.csr_list[s..e].iter().copied().filter(|&c| self.parent[c as usize] == dir && self.is_live(c)));
+        }
+        if let Some(extra) = self.extra.get(&dir) {
+            let seen: HashSet<EntryId> = if out.is_empty() { HashSet::new() } else { out.iter().copied().collect() };
+            for &c in extra {
+                if self.parent[c as usize] == dir && self.is_live(c) && !seen.contains(&c) {
+                    out.push(c);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn find_child(&self, dir: EntryId, name: &str) -> Option<EntryId> {
+        let q = name.to_lowercase();
+        self.children(dir).into_iter().find(|&c| self.name_lower(c) == q)
+    }
+
+    /// Resolves `root_name\a\b` (any case, `/` or `\`, optional trailing separator).
+    pub fn find_path(&self, path: &str) -> Option<EntryId> {
+        let norm = path.replace('/', "\\");
+        let norm = norm.trim_end_matches('\\');
+        let root = self.root_name.to_lowercase();
+        let lower = norm.to_lowercase();
+        let rest = lower.strip_prefix(&root)?;
+        if rest.is_empty() {
+            return Some(ROOT);
+        }
+        let rest = rest.strip_prefix('\\')?;
+        let mut cur = ROOT;
+        for part in rest.split('\\').filter(|p| !p.is_empty()) {
+            cur = self.children(cur).into_iter().find(|&c| self.name_lower(c) == part)?;
+        }
+        Some(cur)
+    }
+
+    pub fn subtree(&self, dir: EntryId) -> &DirTotals {
+        static EMPTY: DirTotals = DirTotals { alloc: 0, size: 0, files: 0, by_cat: [0; CATEGORY_COUNT] };
+        match self.dir_ord.get(dir as usize) {
+            Some(&o) if o != NO_DIR => &self.totals[o as usize],
+            _ => &EMPTY,
+        }
+    }
+
+    /// True when `anc` is `id` itself or one of its ancestors.
+    pub fn is_ancestor(&self, anc: EntryId, id: EntryId) -> bool {
+        let mut cur = id;
+        for _ in 0..MAX_DEPTH {
+            if cur == anc {
+                return true;
+            }
+            if cur == ROOT {
+                return false;
+            }
+            cur = self.parent[cur as usize];
+        }
+        false
+    }
+
+    /// Approximate heap usage (capacities of every column, arena, CSR and the extra map).
+    pub fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        self.parent.capacity() * 4
+            + self.size.capacity() * 8
+            + self.alloc.capacity() * 8
+            + self.mtime.capacity() * 8
+            + self.flags.capacity()
+            + self.cat.capacity()
+            + self.name_off.capacity() * 4
+            + self.name_len.capacity() * 2
+            + self.low_off.capacity() * 4
+            + self.low_len.capacity() * 2
+            + self.dir_ord.capacity() * 4
+            + self.totals.capacity() * size_of::<DirTotals>()
+            + self.arena.capacity()
+            + self.csr_start.capacity() * 4
+            + self.csr_list.capacity() * 4
+            + self.extra.values().map(|v| v.capacity() * 4 + 48).sum::<usize>()
+            + self.rec_first.capacity() * 4
+            + self.entry_rec.capacity() * 4
+            + self.rec_more.values().map(|v| v.capacity() * 4 + 48).sum::<usize>()
+    }
+
+    // ---- saved form ----
+
+    /// Writes the index without its tombstones: the live entries keep their order and get new ids
+    /// (0, 1, 2…). Streams column by column; the only extra memory is the old→new id map.
+    ///
+    /// Layout (little endian): root name (u32 length + UTF-8), entry count `n` (u64), bytes of all names
+    /// (u64), bytes the arena will take with the lowercase copies (u64, a reservation hint), whether there
+    /// is a record map (u8); then `n` of each: parent (u32), size, alloc (u64), mtime (i64), flags, category
+    /// (u8), name length (u16); then the names one after the other; then, with a record map, the MFT record
+    /// of each entry (u32, `u32::MAX` for none). Children, folder totals and the lowercase names are
+    /// rebuilt when reading.
+    pub fn write_to(&self, w: &mut impl Write) -> io::Result<()> {
+        let total = self.len();
+        let mut map = vec![NO_LINK; total];
+        let mut n = 0u32;
+        for (id, m) in map.iter_mut().enumerate() {
+            if self.is_live(id as EntryId) {
+                *m = n;
+                n += 1;
+            }
+        }
+        let live = || (0..total).filter(|&i| map[i] != NO_LINK);
+        let names_len: u64 = live().map(|i| self.name_len[i] as u64).sum();
+        let arena_len: u64 = live().map(|i| self.name_len[i] as u64 + if self.low_off[i] != self.name_off[i] { self.low_len[i] as u64 } else { 0 }).sum();
+        let has_records = live().any(|i| self.entry_rec.get(i).is_some_and(|&r| r != NO_LINK));
+
+        w.write_all(&(self.root_name.len() as u32).to_le_bytes())?;
+        w.write_all(self.root_name.as_bytes())?;
+        w.write_all(&(n as u64).to_le_bytes())?;
+        w.write_all(&names_len.to_le_bytes())?;
+        w.write_all(&arena_len.to_le_bytes())?;
+        w.write_all(&[has_records as u8])?;
+
+        let mut buf = Vec::with_capacity(IO_CHUNK + 16);
+        // A live entry under a removed folder cannot happen (removals take the subtree); it would go under the root.
+        put_col(w, &mut buf, live().map(|i| match map[self.parent[i] as usize] { NO_LINK => ROOT, p => p }.to_le_bytes()))?;
+        put_col(w, &mut buf, live().map(|i| self.size[i].to_le_bytes()))?;
+        put_col(w, &mut buf, live().map(|i| self.alloc[i].to_le_bytes()))?;
+        put_col(w, &mut buf, live().map(|i| self.mtime[i].to_le_bytes()))?;
+        put_col(w, &mut buf, live().map(|i| [self.flags[i] & !Flags::DELETED]))?;
+        put_col(w, &mut buf, live().map(|i| [self.cat[i]]))?;
+        put_col(w, &mut buf, live().map(|i| self.name_len[i].to_le_bytes()))?;
+        for i in live() {
+            buf.extend_from_slice(self.name(i as EntryId).as_bytes());
+            if buf.len() >= IO_CHUNK {
+                w.write_all(&buf)?;
+                buf.clear();
+            }
+        }
+        w.write_all(&buf)?;
+        if has_records {
+            put_col(w, &mut buf, live().map(|i| self.entry_rec.get(i).copied().unwrap_or(NO_LINK).to_le_bytes()))?;
+        }
+        Ok(())
+    }
+
+    /// Reads an index written by `write_to`: every entry live, children and folder totals rebuilt (the
+    /// categories are the saved ones), the MFT record map rebuilt (each record's first entry leads). Garbage
+    /// gives an `Err`, never a panic; counts are checked before anything big is reserved, and a reservation
+    /// that does not fit fails cleanly.
+    pub fn read_from(r: &mut impl Read) -> io::Result<Self> {
+        let root_len = get_u32(r)?;
+        if root_len > MAX_ROOT_NAME {
+            return Err(bad_data("root name too long"));
+        }
+        let mut root = vec![0u8; root_len as usize];
+        r.read_exact(&mut root)?;
+        let root_name = String::from_utf8(root).map_err(|_| bad_data("root name is not UTF-8"))?;
+        let n = get_u64(r)?;
+        let names_len = get_u64(r)?;
+        let arena_len = get_u64(r)?;
+        let has_records = match get_u8(r)? {
+            0 => false,
+            1 => true,
+            _ => return Err(bad_data("record map flag")),
+        };
+        // Ids and arena offsets are u32.
+        if n == 0 || n >= NO_LINK as u64 || names_len > u32::MAX as u64 || arena_len > u32::MAX as u64 || names_len > arena_len {
+            return Err(bad_data("counts out of range"));
+        }
+        let n = n as usize;
+
+        let parent = get_col(r, n, u32::from_le_bytes)?;
+        if parent.first() != Some(&ROOT) || parent.iter().any(|&p| p as usize >= n) {
+            return Err(bad_data("parent out of range"));
+        }
+        let size = get_col(r, n, u64::from_le_bytes)?;
+        let alloc = get_col(r, n, u64::from_le_bytes)?;
+        let mtime = get_col(r, n, i64::from_le_bytes)?;
+        let flags = get_col(r, n, |b: [u8; 1]| b[0] & !Flags::DELETED)?;
+        if flags[0] & Flags::DIR == 0 {
+            return Err(bad_data("the root is not a folder"));
+        }
+        let cat = get_col(r, n, |b: [u8; 1]| b[0])?;
+        let name_len = get_col(r, n, u16::from_le_bytes)?;
+        if name_len.iter().map(|&l| l as u64).sum::<u64>() != names_len {
+            return Err(bad_data("name lengths"));
+        }
+
+        // The names as saved, then the lowercase copies appended after them.
+        let mut arena: Vec<u8> = Vec::new();
+        arena.try_reserve_exact(arena_len as usize).map_err(|_| bad_data("names too large"))?;
+        arena.resize(names_len as usize, 0);
+        r.read_exact(&mut arena)?;
+        let (mut name_off, mut low_off, mut low_len) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+        let mut off = 0usize;
+        for &len in &name_len {
+            let end = off + len as usize;
+            let s = std::str::from_utf8(&arena[off..end]).map_err(|_| bad_data("name is not UTF-8"))?;
+            enum Low {
+                Same,
+                Ascii,
+                Other(String),
+            }
+            let low = if s.is_ascii() {
+                if s.bytes().any(|b| b.is_ascii_uppercase()) {
+                    Low::Ascii
+                } else {
+                    Low::Same
+                }
+            } else {
+                let l = s.to_lowercase();
+                if l == s {
+                    Low::Same
+                } else {
+                    Low::Other(clamp_len(&l).to_string())
+                }
+            };
+            name_off.push(off as u32);
+            match low {
+                Low::Same => {
+                    low_off.push(off as u32);
+                    low_len.push(len);
+                }
+                Low::Ascii => {
+                    let at = arena.len();
+                    arena.extend_from_within(off..end);
+                    arena[at..].make_ascii_lowercase();
+                    low_off.push(at as u32);
+                    low_len.push(len);
+                }
+                Low::Other(l) => {
+                    low_off.push(arena.len() as u32);
+                    low_len.push(l.len() as u16);
+                    arena.extend_from_slice(l.as_bytes());
+                }
+            }
+            if arena.len() > u32::MAX as usize {
+                return Err(bad_data("names too large"));
+            }
+            off = end;
+        }
+        let arena = String::from_utf8(arena).map_err(|_| bad_data("names are not UTF-8"))?;
+
+        let entry_rec = if has_records { get_col(r, n, u32::from_le_bytes)? } else { Vec::new() };
+        let mut dir_ord = Vec::with_capacity(n);
+        let mut folders = 0u32;
+        for &f in &flags {
+            if f & Flags::DIR != 0 {
+                dir_ord.push(folders);
+                folders += 1;
+            } else {
+                dir_ord.push(NO_DIR);
+            }
+        }
+        let mut idx = Index {
+            root_name,
+            parent,
+            size,
+            alloc,
+            mtime,
+            flags,
+            cat,
+            name_off,
+            name_len,
+            low_off,
+            low_len,
+            dir_ord,
+            totals: vec![DirTotals::default(); folders as usize],
+            arena,
+            csr_n: 0,
+            csr_start: vec![],
+            csr_list: vec![],
+            extra: HashMap::new(),
+            change: 0,
+            rec_first: vec![],
+            rec_more: HashMap::new(),
+            entry_rec,
+        };
+        idx.rebuild_records()?;
+        idx.build_children();
+        idx.sum_totals();
+        idx.shrink();
+        Ok(idx)
+    }
+
+    /// Record → entries from `entry_rec` (every entry live): each record's first entry leads.
+    fn rebuild_records(&mut self) -> io::Result<()> {
+        let Some(max) = self.entry_rec.iter().copied().filter(|&r| r != NO_LINK).max() else {
+            self.entry_rec = Vec::new();
+            return Ok(());
+        };
+        let mut first: Vec<u32> = Vec::new();
+        first.try_reserve_exact(max as usize + 1).map_err(|_| bad_data("record numbers too large"))?;
+        first.resize(max as usize + 1, NO_LINK);
+        for (id, &r) in self.entry_rec.iter().enumerate() {
+            if r == NO_LINK {
+                continue;
+            }
+            match first[r as usize] {
+                NO_LINK => first[r as usize] = id as u32,
+                _ => self.rec_more.entry(r).or_default().push(id as u32),
+            }
+        }
+        self.rec_first = first;
+        Ok(())
+    }
+}
+
+/// Extension of a lowercase name: text after the last dot (a leading dot alone is not an extension).
+fn ext_of(low: &str) -> &str {
+    match low.rfind('.') {
+        Some(p) if p > 0 => &low[p + 1..],
+        _ => "",
+    }
+}
+
+pub mod mft;
+pub mod reconcile;
+pub mod snapshot;
+pub mod walk;
+pub mod watch;
+
+#[cfg(test)]
+mod tests;

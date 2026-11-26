@@ -1,0 +1,669 @@
+//! No-admin indexing source: parallel directory walk plus live updates by path.
+//!
+//! `scan_walk` lists folders on a rayon pool (`FindFirstFileExW` with large fetch and the `\\?\`
+//! prefix) while the calling thread is the only writer of the `Index`: it receives each listing,
+//! adds the entries (so it can hand out parent ids) and queues the sub-folders.
+use super::{EntryId, Flags, Index, NewEntry, ScanProgress, ROOT};
+use crate::categories::classify_ext;
+use crate::model::Category;
+use std::collections::HashMap;
+use std::io;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use windows_sys::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Storage::FileSystem::{
+    FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FIND_FIRST_EX_LARGE_FETCH,
+    WIN32_FIND_DATAW,
+};
+
+const PROGRESS_EVERY: u64 = 50_000;
+/// Seconds between 1601-01-01 and 1970-01-01.
+const FILETIME_UNIX_DELTA: i64 = 11_644_473_600;
+
+fn round_up(size: u64, cluster: u64) -> u64 {
+    if cluster == 0 || size == 0 {
+        size
+    } else {
+        size.div_ceil(cluster).saturating_mul(cluster)
+    }
+}
+
+/// Category of a file by its extension, lowercased on the stack: no allocation per file of the walk.
+fn category_of(name: &str) -> Category {
+    let ext = match name.rfind('.') {
+        Some(p) if p > 0 => &name[p + 1..],
+        _ => "",
+    };
+    let mut buf = [0u8; 16];
+    if ext.len() <= buf.len() && ext.is_ascii() {
+        let low = &mut buf[..ext.len()];
+        low.copy_from_slice(ext.as_bytes());
+        low.make_ascii_lowercase();
+        classify_ext(std::str::from_utf8(low).unwrap_or_default())
+    } else {
+        classify_ext(&ext.to_lowercase())
+    }
+}
+
+struct Raw {
+    name: String,
+    attrs: u32,
+    size: u64,
+    mtime: i64,
+}
+
+struct Listing {
+    parent: EntryId,
+    path: PathBuf,
+    entries: Vec<Raw>,
+    denied: bool,
+}
+
+fn wide_pattern(dir: &Path) -> Vec<u16> {
+    let mut w: Vec<u16> = dir.as_os_str().encode_wide().collect();
+    while w.last() == Some(&(b'\\' as u16)) {
+        w.pop();
+    }
+    let prefix: Vec<u16> = r"\\?\".encode_utf16().collect();
+    let mut out = if w.starts_with(&prefix) { vec![] } else { prefix };
+    out.extend(w);
+    out.extend(r"\*".encode_utf16());
+    out.push(0);
+    out
+}
+
+/// Lists one folder. `Err(true)` means access denied, `Err(false)` any other failure (gone, etc.).
+fn list_dir(dir: &Path) -> Result<Vec<Raw>, bool> {
+    let pat = wide_pattern(dir);
+    // SAFETY: `fd` is a valid out buffer for the whole search; the handle is closed before returning.
+    unsafe {
+        let mut fd: WIN32_FIND_DATAW = std::mem::zeroed();
+        let h = FindFirstFileExW(pat.as_ptr(), FindExInfoBasic, &mut fd as *mut _ as *mut _, FindExSearchNameMatch, std::ptr::null(), FIND_FIRST_EX_LARGE_FETCH);
+        if h == INVALID_HANDLE_VALUE {
+            return Err(GetLastError() == ERROR_ACCESS_DENIED);
+        }
+        let mut out = Vec::new();
+        loop {
+            let len = fd.cFileName.iter().position(|&c| c == 0).unwrap_or(fd.cFileName.len());
+            let name = String::from_utf16_lossy(&fd.cFileName[..len]);
+            if name != "." && name != ".." {
+                let ft = ((fd.ftLastWriteTime.dwHighDateTime as u64) << 32) | fd.ftLastWriteTime.dwLowDateTime as u64;
+                out.push(Raw {
+                    name,
+                    attrs: fd.dwFileAttributes,
+                    size: ((fd.nFileSizeHigh as u64) << 32) | fd.nFileSizeLow as u64,
+                    mtime: (ft / 10_000_000) as i64 - FILETIME_UNIX_DELTA,
+                });
+            }
+            if FindNextFileW(h, &mut fd) == 0 {
+                break; // ERROR_NO_MORE_FILES, or an error that ends the listing with what was read
+            }
+        }
+        FindClose(h);
+        Ok(out)
+    }
+}
+
+fn attr_flags(attrs: u32) -> u8 {
+    let mut f = 0;
+    if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        f |= Flags::DIR;
+    }
+    if attrs & FILE_ATTRIBUTE_HIDDEN != 0 {
+        f |= Flags::HIDDEN;
+    }
+    if attrs & FILE_ATTRIBUTE_SYSTEM != 0 {
+        f |= Flags::SYSTEM;
+    }
+    if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        f |= Flags::REPARSE;
+    }
+    f
+}
+
+/// Background mode for the calling thread (`THREAD_MODE_BACKGROUND_BEGIN`: low CPU and I/O priority), or back
+/// to normal.
+pub(crate) fn set_background(on: bool) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END};
+    // SAFETY: affects only the calling thread.
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), if on { THREAD_MODE_BACKGROUND_BEGIN } else { THREAD_MODE_BACKGROUND_END });
+    }
+}
+
+/// Google Drive's hidden folder at the drive root: a copy of My Drive's folder tree with no files. Slow to list
+/// and it doubles every folder name in the search, so cloud volumes do not index it.
+const CLOUD_INTERNAL: &str = ".Encrypted";
+
+fn is_cloud_internal(name: &str) -> bool {
+    name.eq_ignore_ascii_case(CLOUD_INTERNAL)
+}
+
+/// True when `p` is the cloud drive's internal folder at `root` or anything under it.
+pub fn under_cloud_internal(root: &Path, p: &Path) -> bool {
+    rel_components(root, p).is_some_and(|c| c.first().is_some_and(|n| is_cloud_internal(n)))
+}
+
+/// Walks `root` with a thread pool and returns a finalized index named `root_name`. `background`: the pool's
+/// threads run at background priority (the caller sets its own). `cloud`: the volume is a cloud drive, whose
+/// internal `.Encrypted` folder at the root is skipped.
+pub fn scan_walk(root: &Path, root_name: &str, cluster: u64, background: bool, cloud: bool, progress: &dyn Fn(ScanProgress), cancel: &AtomicBool) -> io::Result<Index> {
+    let interrupted = || io::Error::new(io::ErrorKind::Interrupted, "scan cancelled");
+    if cancel.load(Ordering::Relaxed) {
+        return Err(interrupted());
+    }
+    std::fs::metadata(root)?;
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8);
+    let mut builder = rayon::ThreadPoolBuilder::new().num_threads(threads);
+    if background {
+        builder = builder.start_handler(|_| set_background(true));
+    }
+    let pool = builder.build().map_err(io::Error::other)?;
+    // Bounded: listers wait when the single writer below is behind, instead of queueing the whole disk's
+    // listings in memory.
+    let (tx, rx) = mpsc::sync_channel::<Listing>(2 * threads);
+    let spawn = |parent: EntryId, path: PathBuf| {
+        let tx = tx.clone();
+        pool.spawn(move || {
+            let (entries, denied) = match list_dir(&path) {
+                Ok(e) => (e, false),
+                Err(d) => (Vec::new(), d),
+            };
+            let _ = tx.send(Listing { parent, path, entries, denied });
+        });
+    };
+
+    let mut idx = Index::new(root_name);
+    let mut prog = ScanProgress::default();
+    let mut next_report = PROGRESS_EVERY;
+    let mut pending = 1usize;
+    spawn(ROOT, root.to_path_buf());
+    while pending > 0 {
+        let l = rx.recv().map_err(|_| io::Error::other("walk workers vanished"))?;
+        pending -= 1;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(interrupted());
+        }
+        if l.denied {
+            idx.add_flags(l.parent, Flags::NO_ACCESS);
+        }
+        for r in l.entries {
+            if cloud && l.parent == ROOT && r.attrs & FILE_ATTRIBUTE_DIRECTORY != 0 && is_cloud_internal(&r.name) {
+                continue;
+            }
+            let is_dir = r.attrs & FILE_ATTRIBUTE_DIRECTORY != 0;
+            let flags = Flags(attr_flags(r.attrs));
+            let (size, alloc) = if is_dir { (0, 0) } else { (r.size, round_up(r.size, cluster)) };
+            let id = idx.add(NewEntry { parent: l.parent, name: &r.name, size, alloc, mtime: r.mtime, flags });
+            if is_dir {
+                if r.attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+                    pending += 1;
+                    spawn(id, l.path.join(&r.name));
+                }
+            } else {
+                prog.files += 1;
+                prog.bytes += alloc;
+                prog.by_cat[category_of(&r.name) as usize] += alloc;
+                if prog.files >= next_report {
+                    next_report += PROGRESS_EVERY;
+                    progress(prog.clone());
+                }
+            }
+        }
+    }
+    progress(prog);
+    idx.finalize();
+    Ok(idx)
+}
+
+#[derive(Clone, Debug)]
+pub struct PathMeta {
+    pub is_dir: bool,
+    pub size: u64,
+    pub alloc: u64,
+    pub mtime: i64,
+    /// A junction or link: its contents are not followed.
+    pub reparse: bool,
+}
+
+fn mtime_of(m: &std::fs::Metadata) -> i64 {
+    match m.modified() {
+        Ok(t) => match t.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => d.as_secs() as i64,
+            Err(e) => -(e.duration().as_secs() as i64),
+        },
+        Err(_) => 0,
+    }
+}
+
+/// Metadata of a path without following links (`None` when it does not exist or cannot be read).
+pub fn stat_path(p: &Path, cluster: u64) -> Option<PathMeta> {
+    let m = std::fs::symlink_metadata(p).ok()?;
+    let is_dir = m.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0;
+    let size = if is_dir { 0 } else { m.len() };
+    let reparse = m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+    Some(PathMeta { is_dir, size, alloc: if is_dir { 0 } else { round_up(size, cluster) }, mtime: mtime_of(&m), reparse })
+}
+
+/// The entries of folder `dir` with their metadata, from the disk (empty when it cannot be read).
+pub fn list_dir_metas(dir: &Path, cluster: u64) -> Vec<(String, PathMeta)> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    rd.flatten().filter_map(|e| Some((e.file_name().to_string_lossy().into_owned(), stat_path(&e.path(), cluster)?))).collect()
+}
+
+/// What each changed path is now on the disk (`None`: gone). Read without the index's lock.
+pub fn stat_all(changed: &[PathBuf], cluster: u64) -> HashMap<PathBuf, Option<PathMeta>> {
+    changed.iter().map(|p| (p.clone(), stat_path(p, cluster))).collect()
+}
+
+/// The changed paths that are folders on the disk (not links) the index does not hold as folders: their
+/// contents have to be read. Needs only a read of the index.
+pub fn new_dirs(idx: &Index, root: &Path, metas: &HashMap<PathBuf, Option<PathMeta>>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = metas
+        .iter()
+        .filter(|(_, m)| m.as_ref().is_some_and(|m| m.is_dir && !m.reparse))
+        .filter(|(p, _)| {
+            let Some(comps) = rel_components(root, p).filter(|c| !c.is_empty()) else { return false };
+            let mut cur = ROOT;
+            for c in &comps {
+                match idx.find_child(cur, c) {
+                    Some(id) if idx.is_dir(id) => cur = id,
+                    _ => return true,
+                }
+            }
+            false
+        })
+        .map(|(p, _)| p.clone())
+        .collect();
+    out.sort();
+    out
+}
+
+/// The listings of `dirs` and of every folder under them (not following links), from the disk. Read without
+/// the index's lock.
+pub fn list_trees(dirs: &[PathBuf], cluster: u64) -> HashMap<PathBuf, Vec<(String, PathMeta)>> {
+    let mut out = HashMap::new();
+    let mut todo: Vec<PathBuf> = dirs.to_vec();
+    while let Some(d) = todo.pop() {
+        if out.contains_key(&d) {
+            continue;
+        }
+        let entries = list_dir_metas(&d, cluster);
+        todo.extend(entries.iter().filter(|(_, m)| m.is_dir && !m.reparse).map(|(n, _)| d.join(n)));
+        out.insert(d, entries);
+    }
+    out
+}
+
+/// Path components below `root` (case-insensitive prefix match); `None` when outside it.
+fn rel_components(root: &Path, p: &Path) -> Option<Vec<String>> {
+    let low = |c: std::path::Component| c.as_os_str().to_string_lossy().to_lowercase();
+    let mut rc = root.components();
+    let mut pc = p.components();
+    loop {
+        match (rc.next(), pc.next()) {
+            (None, first) => {
+                return Some(first.into_iter().chain(pc).map(|c| c.as_os_str().to_string_lossy().to_string()).collect());
+            }
+            (Some(a), Some(b)) if low(a) == low(b) => {}
+            _ => return None,
+        }
+    }
+}
+
+fn flags_of(meta: &PathMeta) -> Flags {
+    let mut bits = if meta.is_dir { Flags::DIR } else { 0 };
+    if meta.is_dir && meta.reparse {
+        bits |= Flags::REPARSE;
+    }
+    Flags(bits)
+}
+
+/// Inserts the contents of an already inserted folder, from `list` (its entries with their metadata).
+fn rescan_dir(idx: &mut Index, id: EntryId, path: &Path, list: &dyn Fn(&Path) -> Vec<(String, PathMeta)>) {
+    for (name, meta) in list(path) {
+        let cid = idx.insert(NewEntry { parent: id, name: &name, size: meta.size, alloc: meta.alloc, mtime: meta.mtime, flags: flags_of(&meta) });
+        if meta.is_dir && !meta.reparse {
+            rescan_dir(idx, cid, &path.join(&name), list);
+        }
+    }
+}
+
+/// The children of the folders a batch touches, by lowercase name: each folder is listed once per batch, not
+/// once per changed name (thousands of new names in one folder were a full scan of it for each one).
+#[derive(Default)]
+struct Kids(HashMap<EntryId, HashMap<String, EntryId>>);
+
+impl Kids {
+    fn get(&mut self, idx: &Index, dir: EntryId, name: &str) -> Option<EntryId> {
+        let map = self.0.entry(dir).or_insert_with(|| idx.children(dir).into_iter().map(|c| (idx.name_lower(c).to_string(), c)).collect());
+        map.get(&name.to_lowercase()).copied()
+    }
+
+    fn added(&mut self, idx: &Index, dir: EntryId, id: EntryId) {
+        if let Some(m) = self.0.get_mut(&dir) {
+            m.insert(idx.name_lower(id).to_string(), id);
+        }
+    }
+
+    fn removed(&mut self, idx: &Index, dir: EntryId, id: EntryId) {
+        if let Some(m) = self.0.get_mut(&dir) {
+            m.remove(idx.name_lower(id));
+        }
+        self.0.remove(&id);
+    }
+}
+
+/// Applies changed paths (created, modified, deleted) to a live index. `stat` says what each path is now and
+/// `list` what a new folder holds: the engine reads both from the disk before it takes the write lock
+/// (`stat_all`, `new_dirs`, `list_trees`), so nothing here waits on the disk. Returns true if anything changed.
+pub fn apply_path_changes(
+    idx: &mut Index,
+    root: &Path,
+    changed: &[PathBuf],
+    stat: &dyn Fn(&Path) -> Option<PathMeta>,
+    list: &dyn Fn(&Path) -> Vec<(String, PathMeta)>,
+    cloud: bool,
+) -> bool {
+    let mut work: Vec<(Vec<String>, &PathBuf)> = changed.iter().filter_map(|p| rel_components(root, p).map(|c| (c, p))).filter(|(c, _)| !c.is_empty()).collect();
+    if cloud {
+        work.retain(|(c, _)| !is_cloud_internal(&c[0]));
+    }
+    // Parents before children.
+    work.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.1.cmp(b.1)));
+    work.dedup_by(|a, b| a.1 == b.1);
+    let mut any = false;
+    let mut kids = Kids::default();
+    for (comps, path) in work {
+        let (name, dirs) = comps.split_last().expect("non-empty");
+        let mut parent = ROOT;
+        let mut ok = true;
+        for d in dirs {
+            match kids.get(idx, parent, d) {
+                Some(c) if idx.is_dir(c) => parent = c,
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            continue; // unknown parent: its own change event will bring it
+        }
+        let existing = kids.get(idx, parent, name);
+        let Some(meta) = stat(path) else {
+            if let Some(id) = existing {
+                kids.removed(idx, parent, id);
+                idx.remove(id);
+                any = true;
+            }
+            continue;
+        };
+        if let Some(id) = existing {
+            if idx.is_dir(id) == meta.is_dir {
+                if !meta.is_dir && (idx.size(id) != meta.size || idx.alloc(id) != meta.alloc || idx.mtime(id) != meta.mtime) {
+                    idx.update_size(id, meta.size, meta.alloc, meta.mtime);
+                    any = true;
+                }
+                continue;
+            }
+            // A file became a folder or the other way around.
+            kids.removed(idx, parent, id);
+            idx.remove(id);
+        }
+        let id = idx.insert(NewEntry { parent, name, size: meta.size, alloc: meta.alloc, mtime: meta.mtime, flags: flags_of(&meta) });
+        kids.added(idx, parent, id);
+        if meta.is_dir && !meta.reparse {
+            rescan_dir(idx, id, path, list);
+        }
+        any = true;
+    }
+    any
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::ROOT;
+    use std::fs;
+    use std::process::Command;
+
+    fn scan(root: &Path, cluster: u64) -> Index {
+        let name = root.to_string_lossy().to_string();
+        scan_walk(root, &name, cluster, false, false, &|_| {}, &AtomicBool::new(false)).unwrap()
+    }
+
+    #[test]
+    fn walk_counts_files_and_sizes() {
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir_all(t.path().join("a").join("b")).unwrap();
+        fs::write(t.path().join("a").join("b").join("c.txt"), vec![0u8; 1000]).unwrap();
+        fs::write(t.path().join("d.bin"), vec![0u8; 5000]).unwrap();
+        let idx = scan(t.path(), 4096);
+        let c = idx.find_path(&format!("{}\\a\\b\\c.txt", idx.root_name())).unwrap();
+        let d = idx.find_child(ROOT, "d.bin").unwrap();
+        assert_eq!(idx.size(c), 1000);
+        assert_eq!(idx.alloc(c), 4096);
+        assert_eq!(idx.alloc(d), 8192);
+        assert_eq!(idx.subtree(ROOT).files, 2);
+        assert_eq!(idx.subtree(ROOT).alloc, 4096 + 8192);
+        assert!(idx.mtime(c) > 1_600_000_000);
+        assert_eq!(idx.path(c), t.path().join("a").join("b").join("c.txt").to_string_lossy());
+    }
+
+    #[test]
+    fn walk_skips_junction_loop() {
+        let t = tempfile::tempdir().unwrap();
+        fs::write(t.path().join("f.txt"), b"x").unwrap();
+        let st = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(t.path().join("loop")).arg(t.path()).output().unwrap();
+        assert!(st.status.success(), "{st:?}");
+        let idx = scan(t.path(), 4096);
+        let l = idx.find_child(ROOT, "loop").unwrap();
+        assert!(idx.flags(l).has(Flags::REPARSE));
+        assert!(idx.flags(l).has(Flags::DIR));
+        assert!(idx.children(l).is_empty());
+        assert_eq!(idx.subtree(ROOT).files, 1);
+    }
+
+    #[test]
+    fn walk_marks_no_access_dirs() {
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir(t.path().join("locked")).unwrap();
+        fs::write(t.path().join("locked").join("secret.txt"), b"x").unwrap();
+        fs::write(t.path().join("ok.txt"), b"x").unwrap();
+        let who = Command::new("whoami").output().unwrap();
+        let user = String::from_utf8_lossy(&who.stdout).trim().to_string();
+        let locked = t.path().join("locked");
+        let deny = Command::new("icacls").arg(&locked).args(["/deny", &format!("{user}:(OI)(CI)(RD)")]).output().unwrap();
+        assert!(deny.status.success(), "{deny:?}");
+        let idx = scan(t.path(), 4096);
+        // Restore before asserting so the tempdir can be removed even if an assert fails.
+        let _ = Command::new("icacls").arg(&locked).args(["/remove:d", &user]).output();
+        let l = idx.find_child(ROOT, "locked").unwrap();
+        assert!(idx.flags(l).has(Flags::NO_ACCESS));
+        assert!(idx.children(l).is_empty());
+        assert!(idx.find_child(ROOT, "ok.txt").is_some());
+    }
+
+    #[test]
+    fn category_from_the_extension_without_lowercasing_the_name() {
+        for name in ["FOTO.JPG", "video.Mp4", "archivo", ".gitignore", "Ñandú año.PDF", "x.ÑAÑ", "a.b.C", "punto.", "largo.ABCDEFGHIJKLMNOPQRSTUVWXYZ"] {
+            let low = name.to_lowercase();
+            let ext = match low.rfind('.') {
+                Some(p) if p > 0 => &low[p + 1..],
+                _ => "",
+            };
+            assert_eq!(category_of(name), classify_ext(ext), "{name}");
+        }
+    }
+
+    #[test]
+    fn walk_cancels() {
+        let t = tempfile::tempdir().unwrap();
+        fs::write(t.path().join("f.txt"), b"x").unwrap();
+        let cancel = AtomicBool::new(true);
+        let r = scan_walk(t.path(), "x", 4096, false, false, &|_| {}, &cancel);
+        assert_eq!(r.err().map(|e| e.kind()), Some(io::ErrorKind::Interrupted));
+    }
+
+    /// No folder listings: new folders come in empty.
+    fn no_listing(_: &Path) -> Vec<(String, PathMeta)> {
+        Vec::new()
+    }
+
+    #[test]
+    fn a_burst_into_one_folder_is_applied_in_one_pass() {
+        let root = PathBuf::from("C:\\fake");
+        let mut idx = Index::new("C:\\fake");
+        idx.add(NewEntry { parent: ROOT, name: "lote", size: 0, alloc: 0, mtime: 0, flags: Flags(Flags::DIR) });
+        idx.finalize();
+        // `npm install`, an extracted archive: thousands of new names in the same folder in one batch.
+        let paths: Vec<PathBuf> = (0..20_000).map(|i| root.join("lote").join(format!("f{i:05}.tmp"))).collect();
+        let stat = |_: &Path| Some(PathMeta { is_dir: false, size: 1, alloc: 4096, mtime: 5, reparse: false });
+        let t = std::time::Instant::now();
+        assert!(apply_path_changes(&mut idx, &root, &paths, &stat, &no_listing, false));
+        assert_eq!(idx.subtree(ROOT).files, 20_000);
+        // Every name is found again (one look at the folder per batch, not one per name).
+        assert!(!apply_path_changes(&mut idx, &root, &paths, &stat, &no_listing, false));
+        assert!(t.elapsed() < std::time::Duration::from_secs(3), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn a_new_folder_is_filled_from_its_listing() {
+        let root = PathBuf::from("C:\\fake");
+        let mut idx = Index::new("C:\\fake");
+        idx.finalize();
+        let dir = |p: &str| (root.join(p), PathMeta { is_dir: true, size: 0, alloc: 0, mtime: 5, reparse: false });
+        let file = |n: &str, size| (n.to_string(), PathMeta { is_dir: false, size, alloc: size, mtime: 5, reparse: false });
+        let metas: HashMap<PathBuf, PathMeta> = [dir("nueva")].into_iter().collect();
+        let listings: HashMap<PathBuf, Vec<(String, PathMeta)>> = [
+            (root.join("nueva"), vec![file("a.txt", 10), ("sub".to_string(), dir("x").1)]),
+            (root.join("nueva").join("sub"), vec![file("b.txt", 20)]),
+        ]
+        .into_iter()
+        .collect();
+        let stat = |p: &Path| metas.get(p).cloned();
+        let list = |p: &Path| listings.get(p).cloned().unwrap_or_default();
+        assert!(apply_path_changes(&mut idx, &root, &[root.join("nueva")], &stat, &list, false));
+        assert_eq!(idx.subtree(ROOT).files, 2);
+        assert_eq!(idx.subtree(ROOT).alloc, 30);
+        assert!(idx.find_path("C:\\fake\\nueva\\sub\\b.txt").is_some());
+    }
+
+    #[test]
+    fn the_disk_is_read_before_the_index_is_locked() {
+        let t = tempfile::tempdir().unwrap();
+        fs::write(t.path().join("viejo.txt"), b"x").unwrap();
+        let mut idx = scan(t.path(), 4096);
+        fs::create_dir_all(t.path().join("nueva").join("sub")).unwrap();
+        fs::write(t.path().join("nueva").join("sub").join("c.txt"), vec![0u8; 100]).unwrap();
+        fs::write(t.path().join("viejo.txt"), b"xyz").unwrap();
+        let changed = [t.path().join("nueva"), t.path().join("viejo.txt"), t.path().join("borrado.txt")];
+        // Without the index: what each path is now. With it (a read is enough): which folders are new.
+        let metas = stat_all(&changed, 4096);
+        assert_eq!(metas.len(), 3);
+        assert!(metas[&t.path().join("borrado.txt")].is_none());
+        let fresh = new_dirs(&idx, t.path(), &metas);
+        assert_eq!(fresh, [t.path().join("nueva")]);
+        // Without the index again: those folders, all the way down.
+        let listings = list_trees(&fresh, 4096);
+        assert!(listings.contains_key(&t.path().join("nueva").join("sub")));
+        // The write lock only applies what was read: no disk access in there.
+        let stat = |p: &Path| metas.get(p).cloned().flatten();
+        let list = |p: &Path| listings.get(p).cloned().unwrap_or_else(|| panic!("read under the lock: {p:?}"));
+        assert!(apply_path_changes(&mut idx, t.path(), &changed, &stat, &list, false));
+        assert_eq!(idx.subtree(ROOT).files, 2);
+        assert_eq!(idx.size(idx.find_child(ROOT, "viejo.txt").unwrap()), 3);
+    }
+
+    #[test]
+    fn apply_path_changes_add_update_remove() {
+        let root = PathBuf::from("C:\\fake");
+        let mut idx = Index::new("C:\\fake");
+        idx.finalize();
+        let mut metas: HashMap<PathBuf, PathMeta> = HashMap::new();
+        let m = |is_dir, size, alloc| PathMeta { is_dir, size, alloc, mtime: 5, reparse: false };
+        let f1 = root.join("sub").join("a.txt");
+        metas.insert(root.join("sub"), m(true, 0, 0));
+        metas.insert(f1.clone(), m(false, 10, 4096));
+        let stat = |p: &Path| metas.get(p).cloned();
+        assert!(apply_path_changes(&mut idx, &root, &[f1.clone(), root.join("sub")], &stat, &no_listing, false));
+        assert_eq!(idx.subtree(ROOT).alloc, 4096);
+        assert_eq!(idx.subtree(ROOT).files, 1);
+        assert_eq!(idx.path(idx.find_path("C:\\fake\\sub\\a.txt").unwrap()), "C:\\fake\\sub\\a.txt");
+
+        metas.insert(f1.clone(), m(false, 5000, 8192));
+        let stat = |p: &Path| metas.get(p).cloned();
+        assert!(apply_path_changes(&mut idx, &root, &[f1.clone()], &stat, &no_listing, false));
+        assert_eq!(idx.subtree(ROOT).alloc, 8192);
+        // Nothing changed: reports false.
+        assert!(!apply_path_changes(&mut idx, &root, &[f1.clone()], &stat, &no_listing, false));
+
+        metas.remove(&f1);
+        let stat = |p: &Path| metas.get(p).cloned();
+        assert!(apply_path_changes(&mut idx, &root, &[f1.clone()], &stat, &no_listing, false));
+        assert_eq!(idx.subtree(ROOT).alloc, 0);
+        assert_eq!(idx.subtree(ROOT).files, 0);
+    }
+
+    #[test]
+    fn apply_path_changes_new_dir_rescans_branch() {
+        let t = tempfile::tempdir().unwrap();
+        let mut idx = scan(t.path(), 4096);
+        fs::create_dir_all(t.path().join("n").join("m")).unwrap();
+        fs::write(t.path().join("n").join("m").join("z.txt"), vec![0u8; 100]).unwrap();
+        let stat = |p: &Path| stat_path(p, 4096);
+        assert!(apply_path_changes(&mut idx, t.path(), &[t.path().join("n")], &stat, &|p| list_dir_metas(p, 4096), false));
+        assert_eq!(idx.subtree(ROOT).files, 1);
+        assert_eq!(idx.subtree(ROOT).alloc, 4096);
+    }
+
+    fn drive_like_tree() -> tempfile::TempDir {
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir_all(t.path().join(".Encrypted").join("Docs")).unwrap();
+        fs::create_dir_all(t.path().join("Docs").join(".Encrypted")).unwrap();
+        fs::create_dir_all(t.path().join(".shortcut-targets-by-id")).unwrap();
+        fs::write(t.path().join("a.txt"), b"1").unwrap();
+        t
+    }
+
+    #[test]
+    fn cloud_walk_skips_the_root_encrypted_folder() {
+        let t = drive_like_tree();
+        let name = t.path().to_string_lossy().to_string();
+        let idx = scan_walk(t.path(), &name, 4096, false, true, &|_| {}, &AtomicBool::new(false)).unwrap();
+        assert!(idx.find_path(&format!(r"{name}\.Encrypted")).is_none(), "the drive's internal copy is not indexed");
+        assert!(idx.find_path(&format!(r"{name}\.Encrypted\Docs")).is_none());
+        assert!(idx.find_path(&format!(r"{name}\Docs\.Encrypted")).is_some(), "only the one at the root");
+        assert!(idx.find_path(&format!(r"{name}\.shortcut-targets-by-id")).is_some());
+    }
+
+    #[test]
+    fn local_walk_keeps_the_encrypted_folder() {
+        let t = drive_like_tree();
+        let name = t.path().to_string_lossy().to_string();
+        let idx = scan_walk(t.path(), &name, 4096, false, false, &|_| {}, &AtomicBool::new(false)).unwrap();
+        assert!(idx.find_path(&format!(r"{name}\.Encrypted\Docs")).is_some());
+    }
+
+    #[test]
+    fn cloud_live_changes_under_the_root_encrypted_folder_are_ignored() {
+        let t = drive_like_tree();
+        let name = t.path().to_string_lossy().to_string();
+        let mut idx = scan_walk(t.path(), &name, 4096, false, true, &|_| {}, &AtomicBool::new(false)).unwrap();
+        fs::write(t.path().join(".Encrypted").join("x"), b"zz").unwrap();
+        fs::create_dir_all(t.path().join(".Encrypted").join("n").join("m")).unwrap();
+        let stat = |p: &Path| stat_path(p, 4096);
+        let changed = [t.path().join(".Encrypted").join("x"), t.path().join(".encrypted"), t.path().join(".Encrypted").join("n")];
+        assert!(!apply_path_changes(&mut idx, t.path(), &changed, &stat, &|p| list_dir_metas(p, 4096), true));
+        assert!(idx.find_path(&format!(r"{name}\.Encrypted")).is_none());
+        // A normal drive keeps following it.
+        let mut local = scan_walk(t.path(), &name, 4096, false, false, &|_| {}, &AtomicBool::new(false)).unwrap();
+        fs::write(t.path().join(".Encrypted").join("y"), b"zz").unwrap();
+        assert!(apply_path_changes(&mut local, t.path(), &[t.path().join(".Encrypted").join("y")], &stat, &|p| list_dir_metas(p, 4096), false));
+    }
+}

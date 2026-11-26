@@ -1,0 +1,157 @@
+pub mod categories;
+pub mod commands;
+pub mod elevation;
+pub mod engine;
+pub mod index;
+pub mod model;
+#[cfg(test)]
+pub mod testutil;
+pub mod paths;
+pub mod protected;
+pub mod query;
+pub mod search;
+pub mod settings;
+pub mod shell;
+pub mod single_instance;
+pub mod tabs;
+pub mod volumes;
+
+use elevation::Relaunch;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
+
+/// `--bench <file>`, else `ALPHADISK_BENCH`: where the engine appends its timing lines.
+fn bench_path(args: &[String], env: Option<String>) -> Option<PathBuf> {
+    elevation::arg_value(args, elevation::BENCH_ARG).or(env).filter(|p| !p.is_empty()).map(PathBuf::from)
+}
+
+/// Development flags on an elevated release copy: a remote debugging port would let any program drive the
+/// admin window (and recycle with admin rights), and the bench log would append to any file as admin. There
+/// CDP is ignored and the bench log is kept only inside the data folder. Debug builds and copies without
+/// admin take them as given.
+fn dev_flags(cdp: Option<u16>, bench: Option<PathBuf>, elevated: bool, release: bool, data_dir: &Path) -> (Option<u16>, Option<PathBuf>) {
+    if !elevated || !release {
+        return (cdp, bench);
+    }
+    let inside = |p: &Path| {
+        let (Ok(p), Ok(d)) = (protected::normalize(&p.to_string_lossy()), protected::normalize(&data_dir.to_string_lossy())) else {
+            return false;
+        };
+        let (p, d) = (p.to_uppercase(), d.to_uppercase());
+        p.len() > d.len() && p.starts_with(&d) && (d.ends_with('\\') || p.as_bytes()[d.len()] == b'\\')
+    };
+    (None, bench.filter(|b| inside(b)))
+}
+
+pub fn run() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let elevated = elevation::is_elevated();
+    // A second launch brings the first one to the front and leaves. With `--replace` (the elevated copy of
+    // a relaunch) it waits for the instance it replaces to close instead.
+    let wait = if args.iter().any(|a| a == elevation::REPLACE_ARG) { 5000 } else { 0 };
+    let Some(guard) = single_instance::acquire(wait) else {
+        single_instance::focus_existing();
+        return;
+    };
+    // Without admin, ask Windows for it once (after the instance check, so an open AlphaDisk never costs a
+    // prompt). Accepted: the elevated copy takes over, waiting for this mutex (`--replace`). Cancelled or
+    // failed: this one goes on in slow mode.
+    if !elevated && !elevation::skip_elevation(&args) {
+        let relaunch = elevation::relaunch_args(&args, std::env::var(elevation::BENCH_ENV).ok());
+        if elevation::relaunch_elevated(&relaunch) == Relaunch::Started {
+            drop(guard);
+            return;
+        }
+    }
+    // The guard lives as long as the app (until `run` returns or the process exits).
+    let _guard = guard;
+    let bench = bench_path(&args, std::env::var(elevation::BENCH_ENV).ok());
+    // `--cdp-port N`: opens the WebView2 remote debugging port.
+    let cdp_port = elevation::arg_value(&args, "--cdp-port").and_then(|v| v.parse::<u16>().ok());
+    let (cdp_port, bench) = dev_flags(cdp_port, bench, elevated, !cfg!(debug_assertions), &paths::data_dir());
+    tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![
+            commands::volumes,
+            commands::set_volumes,
+            commands::status,
+            commands::elevate,
+            commands::search,
+            commands::page,
+            commands::large,
+            commands::folder,
+            commands::types,
+            commands::projects,
+            commands::cleanup,
+            commands::apps,
+            commands::open_path,
+            commands::reveal_path,
+            commands::check_protected,
+            commands::recycle,
+            commands::open_recycle_bin,
+            commands::open_apps_settings
+        ])
+        .setup(move |app| {
+            let engine = engine::Engine::new(paths::data_dir(), Arc::new(commands::AppSink(app.handle().clone())), elevated);
+            engine.set_bench(bench);
+            engine.start();
+            app.manage(engine);
+            app.manage(Arc::new(tabs::TabCache::default()));
+            let mut win = WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
+                .title("AlphaDisk")
+                .inner_size(1200.0, 780.0)
+                .min_inner_size(720.0, 480.0)
+                .decorations(false)
+                .background_color(tauri::window::Color(0x0E, 0x0E, 0x10, 0xFF))
+                // The elevated process gets its own profile, so the two never fight over one.
+                .data_directory(paths::webview_dir(elevated));
+            if let Some(port) = cdp_port {
+                // Replaces Tauri's default browser args, so its default feature switches are repeated.
+                win = win.additional_browser_args(&format!("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --remote-debugging-port={port}"));
+            }
+            win.build()?;
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building AlphaDisk")
+        .run(|app, event| {
+            // The window is gone: stop the volumes and save their indexes before the process ends (blocking;
+            // a second call, on `Exit`, finds nothing new to write).
+            if let RunEvent::ExitRequested { .. } | RunEvent::Exit = event {
+                if let Some(engine) = app.try_state::<Arc<engine::Engine>>() {
+                    engine.shutdown();
+                }
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bench_path_prefers_the_argument() {
+        let a = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(bench_path(&a(&["--bench", "x.jsonl"]), Some("y.jsonl".into())), Some(PathBuf::from("x.jsonl")));
+        assert_eq!(bench_path(&a(&["--cdp-port", "9333"]), Some("y.jsonl".into())), Some(PathBuf::from("y.jsonl")));
+        assert_eq!(bench_path(&[], Some(String::new())), None);
+        assert_eq!(bench_path(&[], None), None);
+    }
+
+    #[test]
+    fn an_elevated_release_ignores_cdp_and_writes_bench_only_in_its_data_folder() {
+        let data = Path::new(r"C:\Users\b\AppData\Local\AlphaDisk");
+        let b = |s: &str| Some(PathBuf::from(s));
+        // Without admin, or in a debug build, they are taken as given.
+        assert_eq!(dev_flags(Some(9333), b(r"C:\x\bench.jsonl"), false, true, data), (Some(9333), b(r"C:\x\bench.jsonl")));
+        assert_eq!(dev_flags(Some(9333), b(r"C:\x\bench.jsonl"), true, false, data), (Some(9333), b(r"C:\x\bench.jsonl")));
+        // Elevated release: no CDP, and the bench log only inside the data folder.
+        assert_eq!(dev_flags(Some(9333), None, true, true, data), (None, None));
+        assert_eq!(dev_flags(None, b(r"C:\Windows\System32\drivers\etc\hosts"), true, true, data), (None, None));
+        let inside = b(r"c:\users\b\appdata\local\alphadisk\bench.jsonl");
+        assert_eq!(dev_flags(None, inside.clone(), true, true, data), (None, inside));
+        for out in [r"C:\Users\b\AppData\Local\AlphaDisk\..\evil.txt", r"C:\Users\b\AppData\Local\AlphaDiskX\b.jsonl", r"C:\Users\b\AppData\Local\AlphaDisk", "bench.jsonl"] {
+            assert_eq!(dev_flags(None, b(out), true, true, data).1, None, "{out}");
+        }
+    }
+}

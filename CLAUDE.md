@@ -1,0 +1,316 @@
+# AlphaDisk
+
+Búsqueda instantánea de archivos (tipo Everything) y uso del disco (tipo WizTree) para Windows.
+Tauri 2 + Rust + SolidJS. Diseño: `docs/es/specs/2026-11-24-alphadisk-design.md`.
+
+## Estado
+
+Tareas 1 a 7 hechas: esqueleto, índice en memoria, recorrido de carpetas (modo lento), búsqueda, motor de
+volúmenes, la interfaz base con la pestaña Buscar (las otras pestañas muestran «Próximamente») y el parser
+NTFS puro (`src-tauri/src/index/mft/`: sector de arranque, runlists y registros FILE).
+Tarea 8 hecha: el lector de la MFT (`index/mft/reader.rs`, `scan_mft`) y el mapa registro→entradas del
+`Index`, probados con volúmenes sintéticos en memoria.
+**Sin imagen NTFS de prueba, por decisión del usuario (25/11):** el lector de la MFT se verifica solo sobre el C:
+real, elevado y de solo lectura (`tests/live_c.rs`, tarea 9). No crear discos virtuales ni formatear nada.
+Tarea 9 hecha: elevación (`elevation.rs`: relanzar con `runas`, `--replace`), lectura de `\\.\C:`
+(`index/mft/live.rs`: `VolumeHandle`, `VolumeReader`, `scan_volume`), modo MFT en el motor si está elevado +
+NTFS + no nube (si falla, recorre), aviso «Modo lento (sin admin)» con el botón «Abrir como admin»,
+`--bench <archivo>`, y la primera vez no indexa nada hasta «Empezar». Tests vivos elevados en C: pasados
+(25/11): escaneo en 7,2 s, −0,22 % contra lo usado (números en `docs/es/Verification.md`). **La memoria no
+cumple la meta**: 503 MB de índice para 4,77 M de entradas (~110 B por entrada); queda para la revisión final.
+La prueba a mano del exe release con UAC quedó para después de la tarea 11.
+Tarea 10 hecha: cambios en vivo por el USN journal en modo MFT
+(`index/mft/usn.rs`: `query_journal`, `parse_usn_buffer`, `read_record`, `gather`, `watch_usn`; y
+`index/reconcile.rs`: `reconcile`, el único camino para altas, bajas, renombres, tamaños y hardlinks, y
+`apply_batch`). El modo lento sigue con el vigilante de carpetas (`notify`). Si se pierde el journal: pasada
+completa nueva; sin journal: pasada nueva cada 10 min. En C: real (25/11): crear, crecer y borrar se ven en
+~200 ms; el escaneo da 0 registros dañados después de arreglar el lector (números en `docs/es/Verification.md`).
+`live_usn_read_record_on_real_records` se vuelve a correr con la suite viva después de la tarea 11.
+Tarea 11 hecha (falta verificarla sobre C: real, elevada): índice guardado (`index/snapshot.rs`: `save`,
+`load`, `startup_plan`; `Index::write_to`/`read_from`) en `data_dir\index\<serie-hex>.bin`, al cerrar
+(`RunEvent::ExitRequested` → `shutdown`) y cada 10 min. Al abrir se carga y se muestra antes de leer el disco;
+en modo MFT el journal lo pone al día desde la posición guardada (sin escanear), si no una pasada completa lo
+reemplaza. Regla R6: reemplazar el índice entero sube la `epoch` del volumen; las filas viejas de `search`/`page`
+vuelven `deleted` y vacías, e `index-changed` lleva `reset: true`. Sintético de 4,8 M (release): carga en
+~0,6–0,7 s, guardado en ~0,2 s, archivo de 249 MB.
+Tarea 14 hecha (falta la prueba elevada a mano, ver `docs/es/Verification.md`): abrir y mostrar en el
+Explorador sin elevación (`shell.rs`: elevada, por el escritorio con `IShellWindows` → `IShellDispatch2::ShellExecute`;
+sin admin, `ShellExecuteExW`) y papelera (`shell::recycle`: un `IFileOperation` con `RECYCLE_FLAGS`, informe por
+ítem con un `IFileOperationProgressSink`). Zonas protegidas en `protected.rs` (`protected_reason` es solo texto;
+`blocked_reason` además mira nombres 8.3, links de las carpetas de arriba y las carpetas de usuario).
+Interfaz: `src/actions.ts` (↵ mostrar, Ctrl+↵ abrir, espacio marcar, Supr papelera), marcas por pestaña en
+`store.ts` (`marks`, `currentRow`), `widgets/toast.ts` + `ToastHost.tsx`, y `askConfirm` con líneas (`sections`).
+Tarea 15 hecha: pestaña Proyectos (`tabs/projects.rs`: `detect_projects`, pura sobre el `Index`, en `TabCache` por (epoch, change_count); comando `projects(letter, filter)`; `src/tabs/ProjectsTab.tsx`). Supr manda las carpetas pesadas de un proyecto (o la línea elegida) a la papelera por `recycleHeavy` → `recycleItems`, con «Se regeneran con: …».
+Tarea 16 hecha: pestaña Limpieza (`tabs/cleanup.rs`: `cleanup_groups` pura sobre el `Index` + `CleanupEnv`, en `TabCache` por (epoch, change_count); comando `cleanup(letter, filter)`, el cuadro de arriba filtra con `filter_groups`; `src/tabs/CleanupTab.tsx`). Nada viene marcado; espacio marca un item o un grupo entero, Supr o el botón mandan lo marcado por `recycleItems`. En modo lento `C:\Windows\Temp` no se lee y su grupo no aparece. Ocultos y de sistema (`desktop.ini`, `Thumbs.db`) nunca se ofrecen.
+Tarea 17 hecha: pestaña Apps (`tabs/apps.rs`: `read_uninstall_entries` lee solo-lectura las 3 raíces Uninstall con `winreg`; `app_rows_with` pura, tamaño = subárbol de `location` en el índice de su unidad, salvo carpetas compartidas, y si no `EstimatedSize`; comando `apps()` sin letra; `src/tabs/AppsTab.tsx`). Enter muestra la carpeta; «Desinstalar» abre Configuración › Aplicaciones (`open_apps_settings`).
+Tarea 18 (fase A, borrador): scripts de versión e instalación (`scripts/release.mjs`, `scripts/install.mjs`,
+`build-release.bat`) y primera versión 0.1.0. Rama de trabajo: `desarrollo-0.1` (sin remoto: commits y tags solo locales).
+
+**Estado general: todas las pestañas hechas (Buscar, Grandes, Carpetas, Proyectos, Limpieza, Apps).** Revisión
+final hecha (`.superpowers/sdd/2026-11-25-alphadisk-plan/final-review.md`) y su ola de arreglos (I1–I6 y los
+menores de la regla R13). Falta la re-revisión acotada, la versión 0.1.1 y la verificación elevada (las hace el
+controlador, con el aviso de Windows aceptado a mano).
+
+Ola de arreglos (26/11), lo que cambió en el comportamiento:
+- Reemplazar el índice de un volumen (R6) es por volumen de punta a punta: los comandos arman ids y filas con un
+  solo read guard (`Engine::with_index_rows`), Carpetas guarda `{letter, epoch, id}` (`folderPos` en `store.ts`;
+  un id de otra epoch muestra la raíz) y `index-changed {letter, reset}` solo borra las marcas de ese volumen y
+  reinicia las pestañas de ese volumen (`handleReset`, `volumeReset`); Buscar se refresca en el lugar.
+- Modo lento: vigía propio de `ReadDirectoryChangesW` (`index/watch.rs`, sin `notify`) que arranca **antes** del
+  recorrido (lo que cambia mientras se recorre se aplica después de instalar) y avisa cuando se pierden cambios
+  (búfer desbordado, `ERROR_NOTIFY_ENUM_DIR` o vigía terminado): línea `watch lost X:`, «Al día» se apaga y a los
+  60 s se recorre de nuevo en segundo plano. Google Drive se recorre de nuevo cada 15 min aunque el vigía ande,
+  todo el recorrido (también el pool) en prioridad baja.
+- Buscar mezcla los volúmenes respetando el orden (k-way, con corte por generación) y se puede ordenar por
+  coincidencia, nombre, tamaño, fecha o carpeta (texto arriba de la lista, `searchSort`).
+- Memoria del modo lento (I6): el primer cambio en vivo después de una pasada duplicaba todas las columnas del
+  índice (+~400 MB privados en C:); ahora crecen de a 1/64 (`room` en `index/mod.rs`). Medido en release, C: con
+  3,83 M: privados 851,8 MB → 456 MB después de los primeros cambios en vivo (detalle en el informe de la ola).
+- La papelera: un nombre que termina en punto o espacio se rechaza (nunca se reescribe a otro nombre); lo que
+  desaparece sin que Windows diga dónde se busca en la papelera (`$I…`) y si no está va en `unconfirmed`; una
+  unidad en la nube avisa en la pregunta que no tiene papelera.
+- La copia elevada en release ignora `--cdp-port` y solo escribe `--bench` dentro de su carpeta de datos.
+- Abrir de nuevo enfoca la ventana de un `alphadisk.exe` (no cualquier ventana titulada «AlphaDisk»).
+
+Resultados de la verificación final de la 0.1.1 (26/11/2026, detalle en `docs/es/Verification.md`): índice de C:
+por MFT 7,1 s; datos al reabrir 0,87 s; búsquedas p95 25,9 ms; cambios en vivo ~0,2 s; Drive en Buscar con «Drive».
+**No cumplido:** índice 507–532 MB para 4,83 M de entradas (meta 150 MB) y app completa 810 MB privados con admin
+(meta 400 MB). El diseño suponía 1–2 M de entradas; el plan para bajarlo está en «Para la 0.2».
+
+**Interfaz (tarea 6):** estado global en `src/store.ts` (pestaña, texto del cuadro de arriba por `TabId`,
+selección por lista, volúmenes y progreso). Las tareas 12–17 leen `filter(tab)` y usan `lists[tab]`.
+Las pestañas con lista de archivos registran `currentRow[tab]` (la fila seleccionada) y pasan `isMarked` a
+`FileList`; Limpieza (tarea 16) manda a la papelera con `recycleItems` de `actions.ts`.
+
+## Cómo correr
+
+- Rust no está en el PATH: anteponer `PATH="$HOME/.cargo/bin:$PATH"` y usar `CARGO_BUILD_JOBS=2`, siempre en primer plano.
+- Tests de Rust: `cd src-tauri && cargo test`. Interfaz: `npx vitest run` y `npx tsc --noEmit`.
+- Desarrollo: `ALPHADISK_NO_ELEVATE=1 npx tauri dev`. Con CDP: `... npx tauri dev -- -- --cdp-port 9333`, y
+  `node scripts/cdp.mjs eval "document.title"` / `node scripts/cdp.mjs shot <png>`.
+- Algo como admin: `node scripts/run-elevated.mjs <cmd> [args…]` (Windows pide permiso una vez; corre desde la
+  raíz del repo con cargo en el PATH, imprime la salida y devuelve el código). `--no-elevate` primero prueba el
+  envoltorio sin el aviso.
+- El servidor de Vite usa el puerto fijo **1430** (`vite.config.ts` + `devUrl`), porque AlphaTerm usa el 1420.
+- Para ver la primera vez (elegir discos), usar una carpeta de datos nueva: `ALPHADISK_DATA_DIR=<carpeta vacía>`.
+  Nada se indexa hasta «Empezar».
+- Sin `ALPHADISK_NO_ELEVATE=1` (o `--no-elevate`) la app se relanza como admin al abrir y Windows pide
+  permiso; en desarrollo y tests, siempre con la variable.
+- Tests vivos sobre C: (`src-tauri/tests/live_c.rs`, ignorados): compilar sin admin
+  `cargo test --release --test live_c --no-run` (imprime la ruta del exe) y correr ese exe elevado:
+  `node scripts/run-elevated.mjs "<exe>" --ignored --nocapture --test-threads=1`. Nunca compilar como admin.
+  `known_files_setup_without_admin` prueba sin admin cómo se arman los archivos de prueba en %TEMP%.
+- Tiempos: `--bench <archivo>` (o `ALPHADISK_BENCH`) agrega líneas `{event, ms, files, heapBytes, privateBytes}`
+  (`privateBytes`: lo que el proceso tiene comprometido; sin pagefile es lo que se agota), por ejemplo
+  `"event":"index C: mft"`. El índice guardado agrega `bytes`: `snapshot save C:`, `snapshot load C:`;
+  además `usn resume C: - N changed records` (puesta al día por el journal al abrir), `snapshot rejected C: (…)` y
+  `watch lost C:` (el vigía del modo lento perdió cambios).
+- La copia **elevada** del build release ignora `--cdp-port` y solo acepta un `--bench` dentro de su carpeta de
+  datos (M2): para medir la versión instalada elevada usar `--bench %LOCALAPPDATA%\AlphaDisk\bench.jsonl`.
+  El build de desarrollo y la copia sin admin los toman como vienen.
+- Medir la memoria del modo lento (procedimiento de la ola de arreglos): exe release, carpeta de datos nueva con
+  `settings.json` = `{"volumes":["C:"],"firstRunDone":true}`, `ALPHADISK_NO_ELEVATE=1`, `--bench`; esperar la
+  línea `index C: walk`, mirar `PrivateMemorySize64` del proceso un par de minutos (los cambios en vivo) y cerrar
+  con `CloseMainWindow()` (guarda y deja la línea `snapshot save`). Cerrar siempre por PID, nunca por nombre.
+- Medir carga y guardado del índice sin admin (4,8 M de entradas sintéticas):
+  `cargo test --release --lib snapshot_load_4_8m -- --ignored --nocapture`.
+
+## Versiones e instalación
+
+- `build-release.bat` (CRLF; `.gitattributes` fuerza `*.bat eol=crlf`) o `node scripts/release.mjs [--patch|--minor|--major|--misma]`:
+  sube la versión en `package.json`, `tauri.conf.json`, `Cargo.toml` y `Cargo.lock` (paquete `alphadisk`), hace el
+  commit «Versión X» y el tag `vX` (locales, nunca push), compila con `npx tauri build --no-bundle` (en
+  `src-tauri\target\prueba` si `target\release\alphadisk.exe` está abierto) y llama a `scripts/install.mjs`.
+  Si falla la compilación o la instalación, deshace el commit y el tag.
+- `scripts/install.mjs [--desde <carpeta>]` copia `alphadisk.exe` a `%LOCALAPPDATA%\AlphaDisk\versiones\<v>`
+  (si esa versión está abierta, a una carpeta al lado con sello de hora), apunta y renombra el acceso directo del
+  escritorio a «AlphaDisk <v>» y actualiza el anclado de la barra si existe. No borra versiones viejas. **No crea
+  tarea programada** (se sacó del diseño).
+- Los cambios sin commitear quedan afuera del commit de la versión pero se compilan en el exe; el script avisa.
+
+## Repo público
+
+- GitHub: `https://github.com/missingus3r/AlphaDisk` (público, MIT). `main` arranca en un commit limpio, sin el
+  historial de la 0.1: ese historial tenía capturas con archivos reales del disco del dueño. El historial completo
+  queda **solo local**: la rama `desarrollo-0.1` y los tags `privado/v0.1.0` y `privado/v0.1.1`.
+- **Nunca** empujar esa rama ni esos tags: nada de `git push --all` ni `git push --tags`. Se empuja `main` y cada
+  tag nuevo por su nombre (`git push origin main v0.2.0`).
+- Capturas del README: **solo con datos de ejemplo** (`node scripts/screenshots.mjs`: la interfaz real en el
+  navegador con el IPC de Tauri simulado, `demo.html` + `src/demo/`). Nunca capturas de un disco real.
+- Nada personal en el repo: las rutas de ejemplo de tests y documentos usan `C:\Users\usuario`.
+
+## Gotchas
+
+- En el build de desarrollo (sin optimizar) una búsqueda amplia («a», 2,5 M de resultados) tarda ~1,8 s; las
+  metas de velocidad son del build release.
+- C: cambia todo el tiempo: `index-changed` llega cada 500 ms. Buscar refresca como mucho cada 1,5 s y de a
+  una búsqueda por vez; si no, una búsqueda lenta nunca termina (cada refresco la cancela).
+- Chromium no deja un elemento más alto que ~33,5 M px (~600 k filas): la lista usa como mucho 16 M px de
+  scroll y lo reparte proporcionalmente (`MAX_SPACE` en `src/list/FileList.tsx`).
+- Al probar teclas por CDP, los `KeyboardEvent` sintéticos necesitan `cancelable: true` y despacharse en
+  `document.activeElement`; si no, `preventDefault` no hace nada y parece un bug.
+- Los `.cmd` que escribe un script van con CRLF: con LF solo, cmd se come caracteres al principio de las líneas.
+- NTFS: los fixups de un registro FILE van cada **512 bytes** aunque el sector sea de 4096 (registro de 4 KiB
+  = 9 entradas). `parse_record` espera el registro tal como está en el disco (con el USN al final de cada
+  tramo); el de `FSCTL_GET_NTFS_FILE_RECORD` ya viene arreglado (verificado en C: el 25/11: 65.532 de 65.532;
+  `parse_record_fixed`). `read_record` igual mira con `has_raw_fixups` cómo viene y sirve en los dos casos.
+- Para abrir una carpeta con `CreateFile` (por ejemplo para su número de registro) hace falta
+  `FILE_FLAG_BACKUP_SEMANTICS`; `File::open` de std no lo pone y da «acceso denegado».
+- NTFS: en un atributo no residente disperso o comprimido, el tamaño comprimido (en 0x40, cabecera de 0x48)
+  está **solo en el tramo de VCN 0**; los tramos siguientes tienen la cabecera corta (0x40) y los runs justo
+  después. Exigir 0x48 en todos daba «malformed NTFS runlist» en registros reales (38 de 8150 en C:). Un
+  runlist que no se puede leer no tira el registro: queda con nombres y tamaños y `lost_runs = true`
+  (`MftMeta::lost_runs`; `MftMeta::bad_in_use` cuenta los registros en uso que no se pudieron leer).
+- `FSCTL_GET_NTFS_FILE_RECORD` con un registro que no está en uso devuelve el registro en uso **anterior**:
+  `file_record` compara el número devuelto y da `None` si difiere.
+- USN journal: una lectura que espera (`BytesToWaitFor` > 0) queda pendiente hasta que llegue un registro,
+  aunque tenga `Timeout` (la documentación lo dice: el tiempo se repite). En un disco quieto no volvería nunca y
+  el hilo no podría parar, así que `watch_usn` lee sin esperar (`BytesToWaitFor = 0`) y duerme 200 ms si no
+  hubo nada.
+- Modo MFT, después del escaneo: se releen por NTFS los registros que el escaneo no pudo leer (escritos mientras
+  se leían; `MftMeta::bad_records`) y los archivos que quedaron en la raíz porque su carpeta era uno de esos
+  (`bad_children`), y se repasa el último MiB del journal antes del escaneo (lo que NTFS no había escrito al
+  disco todavía). Línea de bench `usn catch-up C: …`.
+- `\\.\C:` solo acepta lecturas de sectores enteros (inicio y largo): `SectorReader` lee bloques de 4 MiB
+  alineados en un búfer propio. Leer el volumen crudo muestra lo que NTFS ya escribió al disco, que va unos
+  segundos atrás de su caché: un archivo recién creado puede no estar todavía (el test vivo reintenta).
+- `$BadClus:$Bad` ocupa todo el volumen como una sola corrida dispersa y NTFS no siempre la marca dispersa:
+  el lector la cuenta como 0.
+- El proceso elevado no hereda el entorno: `ALPHADISK_BENCH` se pasa como `--bench`, pero
+  `ALPHADISK_DATA_DIR` no llega (el elevado usa la carpeta de datos normal).
+- El destructive-guard bloquea comandos de Bash que contengan la palabra «shutdown» (aunque sea código
+  Rust dentro de un heredoc): editar esos archivos con Edit.
+- Índice guardado: `load` verifica el checksum de todo el archivo **antes** de decodificar (dos pasadas sobre
+  el archivo). Así un conteo roto nunca reserva memoria de más (sin pagefile, una reserva enorme aborta).
+  Las bajas se compactan al guardar: los ids cambian solo entre una sesión y la siguiente.
+- `Engine::shutdown` guarda los índices (bloquea ~0,2–0,5 s con C:); dos llamadas seguidas escriben una sola
+  vez (un índice que no cambió desde que se guardó o cargó no se vuelve a escribir).
+- Mientras una pasada completa reemplaza un índice que ya está en pantalla (el guardado, o el de la pasada
+  anterior), el estado del volumen sigue mostrando los totales de ese índice, no el progreso de la pasada, y
+  la memoria es el doble hasta que termina (los dos índices a la vez).
+- `SnapshotHeader::new` toma la hora: en los tests comparar con una cabecera de `saved_at` fijo.
+- Tests del motor: `hold_scans` (solo en tests) frena el escaneo después de cargar el índice guardado, para
+  ver lo cargado antes de que la pasada nueva lo reemplace.
+- Shell y rutas largas: `SHCreateItemFromParsingName` acepta una ruta de más de 260 caracteres pero la pasa a
+  su nombre 8.3 (y con `\\?\` da `E_INVALIDARG`); `shell::shell_path` hace lo mismo antes. En un disco sin
+  nombres 8.3 una ruta larga puede fallar: queda en `failed`, nunca se borra. El `$I` de la papelera guarda
+  la ruta larga original.
+- `#[implement]` del crate `windows` (el sink de `IFileOperation`) necesita `windows-core` como dependencia
+  directa: el macro escribe rutas `windows_core::…`.
+- Disco sin distinción de mayúsculas: `widgets/toast.ts` y un `Toast.tsx` serían el mismo módulo para tsc;
+  por eso el componente es `ToastHost.tsx` (igual que `confirm.ts` / `ConfirmModal.tsx`).
+- Los tests de `shell::` mandan a la papelera real archivos que crean en `%TEMP%` (y abren una cadena COM del
+  escritorio sin lanzar nada). No abren ventanas.
+- Proyectos: no se buscan marcadores dentro de carpetas pesadas, de `.git`, de `AppData` (en cualquier nivel) ni de `Windows` y `Program Files*` **en la raíz del disco** (decisión del usuario: las herramientas instaladas traen `package.json` y llenarían la lista). Una carpeta pesada dentro de esas zonas no es de ningún proyecto. `last_activity` y el total de un proyecto incluyen a los proyectos anidados. Tiempo sobre el índice real de C: (4,58 M de entradas): ~105 ms en release, ~0,8–1,3 s en el build de desarrollo; medir con `ALPHADISK_SNAPSHOT=<index\xxxx.bin> cargo test --release --lib detect_on_saved_index -- --ignored --nocapture` o con `--bench` (línea `projects C: - N projects`).
+- Modo lento: el vigía arranca antes del recorrido y sus cambios esperan en el canal hasta que el índice nuevo
+  está instalado (`changes_while_the_volume_is_walked_are_not_lost`). `hold_installs` (solo en tests) frena entre
+  el recorrido y la instalación; `mute_watch` descarta lo que avisa el vigía (una unidad que no avisa) y
+  `rescan_ms` acorta los 15 min de la nube.
+- Modo lento, cambios en vivo (M3): el disco se lee **antes** del lock de escritura (`stat_all`; con una lectura
+  del índice, `new_dirs`; `list_trees` para las carpetas nuevas) y el lock solo aplica lo leído. Cada carpeta que
+  toca un lote se lista una vez (`Kids` en `walk.rs`): antes, 40 k archivos nuevos en una carpeta tenían el lock
+  de C: tomado más de un minuto en el build de desarrollo (un recorrido de la carpeta por cada nombre) y las
+  pestañas y Buscar esperaban; 20 k nombres ahora se aplican en milisegundos.
+- Columnas del índice: una carga en bloque deja que los `Vec` se dupliquen; después de `finalize` (cambios en
+  vivo) crecen de a 1/64 (`room`). Duplicar ~450 MB de columnas por un archivo nuevo comprometía otro tanto.
+- Mayúsculas Unicode (M20): `to_lowercase` no es la tabla de mayúsculas de NTFS. `İstanbul.txt` queda
+  `i̇stanbul.txt` (con un punto combinante) y `istanbul` no lo encuentra. Bajo impacto; no se arregló.
+
+## Reglas del motor (no romper)
+
+- **Locks de los índices.** Solo `Engine::with_index_rows` arma filas para ids, y con el mismo read guard con que
+  se encontraron los ids (el closure `rows` no toma locks: nunca llamar `with_index*` adentro, dos lecturas
+  anidadas del mismo `RwLock` se traban si hay un escritor esperando). Varios locks de volúmenes a la vez solo
+  para leer y en orden ascendente de slot (`active_vols` ya viene así); hoy solo `Engine::search` lo hace.
+  Ningún escritor toma el lock de un índice mientras espera el de otro.
+- **`snapshot::VERSION` (M16).** La categoría de cada entrada se guarda en el índice y se reusa al cargar: si
+  cambian las reglas de `categories.rs` (o el formato de `Index::write_to`), subir `snapshot::VERSION`; si no,
+  las categorías viejas siguen hasta la próxima pasada completa (en modo MFT con journal, nunca).
+
+## Decisiones tomadas (del registro del plan, R1–R12)
+
+- R1: la raíz de un volumen se llama como su ruta real sin barra final («C:»), así `path()` da rutas que sirven para abrir y la papelera.
+- R2: el índice guardado incluye el mapa registro→entradas; sin él el USN no encuentra entradas.
+- R3: los tests de `parse` pasan un `Clock` fijo.
+- R4: `Index::change_count()` invalida las cachés de Grandes, Tipos, Proyectos y Limpieza, con hasta
+  `tabs::MAX_AGE` (5 s) de atraso mientras solo llegan cambios en vivo (M14; otra epoch las invalida siempre).
+  Las edades de Limpieza se calculan con los grupos (`CleanupGroup::ages`), no en cada pedido.
+- R5: Vite en el puerto fijo 1430 (AlphaTerm usa el 1420).
+- R6: reemplazar un índice entero sube la `epoch` del volumen; las filas viejas salen `deleted` y `index-changed` lleva `reset: true`.
+- R7: `FSCTL_GET_NTFS_FILE_RECORD` devuelve el registro con los fixups ya aplicados (`parse_record_fixed`).
+- R8: `$MFT` puede tener `$ATTRIBUTE_LIST`; el lector junta los extents de los registros de extensión.
+- R9 (usuario): sin imagen NTFS de prueba ni discos virtuales; el lector se verifica solo sobre el C: real, elevado y de solo lectura.
+- R10/R11: la prueba manual de la app (aviso al abrir, modo rápido, «Al día», reabrir, cancelar → modo lento, «Abrir como admin») va una sola vez en la verificación final, sobre la versión instalada.
+- R12: la tarea 18 va en dos fases: scripts, release y mediciones sin admin; después revisión de toda la rama; la verificación elevada se hace una sola vez sobre la última versión instalada.
+- Sin revisión por tarea: una sola revisión completa al final.
+- Límites aceptados (revisión final, `final-review.md`): modo lento sin hardlinks (cuentan doble); agrupar en
+  Grandes sobre los 1.000 más grandes y Carpetas con tope de 5.000 hijos (los dos dicen «Los N más grandes…»);
+  sin fsync antes del rename del índice guardado (uno roto falla el checksum y cuesta una pasada); la memoria del
+  índice (~105–119 B por entrada) no llega a la meta en este C: de 3,8–4,8 M entradas (R14: se re-fija con el usuario).
+  Ya **no** son límites (arreglados en la ola): el multi-volumen de Buscar con C: primero y lo que cambia durante
+  la pasada del modo lento.
+- R13–R15 (ola de arreglos): I1–I6 + M1, M2, M6–M11, M15, M19 y estas notas, y también M3 y M14; el
+  rediseño de la memoria del índice y la CSP (M17) no entran en la 0.1.x.
+
+## Para la 0.2
+
+- Memoria del índice (de la revisión final; mecánico, ~1–2 días, sube `snapshot::VERSION`):
+  - A. `mtime` → `u32` (segundos unix, antes de 1970 = 0) y `alloc` → `u32` en clústeres del volumen: −8 B/entrada.
+  - B. Sin `low_off`/`low_len`: la copia en minúsculas justo después del original, marcada con el bit libre
+    `0x80`; los nombres no ASCII cuyo largo cambia guardan el largo en un mapa aparte: −6 B/entrada.
+  - C. `csr_start` por ordinal de carpeta (`folders + 1`), no por entrada: −~3,3 B/entrada.
+  - D. `DirTotals.by_cat` → `[u32;10]` en clústeres y `files` → `u32`: −~7 B/entrada (44 B por carpeta).
+  - A–D: ~81 B/entrada (~385 MB en C: de 4,77 M; ~120 MB a 1,5 M, la meta del diseño a su escala).
+  - E. Sin copia en minúsculas para nombres ASCII (comparar sin mayúsculas en el bucle, buffer por hilo): −10–13 B.
+  - F. `dir_ord` → rank/select sobre el bit `DIR`: −4 B. A–F: ~64–66 B/entrada.
+  - Más allá: índice guardado mapeado en memoria (solo lectura, no cuenta contra el límite sin pagefile) + delta en RAM.
+- M4: las bajas y los bytes de nombres renombrados no se recuperan mientras la app corre: si las bajas pasan
+  ~25 % de `len()`, reconstruir (escribir y leer en memoria) como un cambio de epoch con la ventana quieta.
+- M5: en modo lento el tamaño asignado ignora archivos dispersos, comprimidos o marcadores de OneDrive
+  (`SPARSE | COMPRESSED | RECALL_ON_DATA_ACCESS | OFFLINE`): usar `GetCompressedFileSizeW` para esos.
+- M12: una unidad en la nube que falta al abrir queda en error hasta reiniciar: volver a mirar cada tanto.
+- M13: los términos con `\` arman y pasan a minúsculas la ruta entera de cada candidato: comparar por segmentos
+  subiendo por los padres, o filtrar antes por el último segmento.
+- M17: CSP en `tauri.conf.json` (`default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:`),
+  probando que no rompa el IPC de Tauri.
+- M18: el test sintético de memoria es optimista (1 carpeta cada 10 archivos, nombres en minúsculas, sin mapa de
+  registros): hacerlo realista (mayúsculas, 1 carpeta cada 6, mapa de registros).
+- Vigilante de rutas (de la última revisión): la cola de cambios no tiene tope durante un recorrido largo (pasada a
+  `Lost` tras N rutas) y no hay espera creciente si pierde cambios una y otra vez (re-recorre cada 60 s); las
+  escrituras en vivo de G: corren con prioridad de fondo (inversión de prioridad con las búsquedas de C:); y tras
+  perder el vigilante el encabezado dice «Indexado, sin cambios en vivo» aunque los cambios se sigan aplicando.
+
+## Global Constraints
+
+**Identidad:** nombre `AlphaDisk`; exe `alphadisk.exe`; crate `alphadisk`, lib `alphadisk_lib`; identificador `uy.alphadisk.app`.
+
+**Datos:** `%LOCALAPPDATA%\AlphaDisk\` (`settings.json`, `index\<serie-hex>.bin`, `webview\`, `webview-admin\`);
+`ALPHADISK_DATA_DIR` la reemplaza (pruebas). Instalación en `%LOCALAPPDATA%\AlphaDisk\versiones\<v>`. Sin tarea programada.
+
+**Elevación y disco:** manifiesto `asInvoker`; al abrir sin elevación la app se relanza con `runas`.
+`ALPHADISK_NO_ELEVATE=1` o `--no-elevate` lo evitan (usarlo siempre en desarrollo y tests). El entorno no pasa al
+proceso elevado: todo va por argumentos (`--cdp-port N`, `--bench <archivo>`, `--replace`); en release la copia
+elevada ignora `--cdp-port` y solo escribe el bench dentro de su carpeta de datos. El disco se abre solo
+para lectura; lo único que modifica archivos del usuario es la papelera.
+
+**Papelera:** `IFileOperation` con `FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING`.
+Nunca borrar para siempre, vaciar la papelera ni ejecutar desinstaladores. Abrir archivos y mostrarlos en el
+Explorador siempre sin elevación (`IShellDispatch2::ShellExecute`); si falla, avisar, nunca caer a un `ShellExecute` elevado.
+
+**Rendimiento:** índice de C por MFT < 15 s; datos en pantalla con índice guardado < 2 s; búsqueda p95 < 50 ms con
+1,5 M de entradas; cambio en disco visible < 2 s; índice < 150 MB por 1,5 M de entradas; app completa < 400 MB.
+
+**Tiempos:** `index-progress` máx. 10/s por volumen; `index-changed` máx. cada 500 ms; páginas de 200 filas; índice
+guardado al cerrar y cada 10 min; sin USN journal, reindexado cada 10 min; Google Drive: nueva pasada cada 15 min si fallan los cambios en vivo.
+
+**Interfaz:** grilla de 7 filas y 40 a 70 columnas según el ancho; umbrales de Limpieza: temporales > 1 día,
+Descargas >= 90 días, dependencias >= 60 días; tamaños en base 1024 con «KB/MB/GB/TB» y números en `es-UY`
+(«54,6 GB», «896.109»). Estilo flat 2.0: sin cajas ni bordes, colores planos, sombra suave solo en lo que flota,
+búsqueda sin contorno, pestañas como texto, botones planos; la grilla es lo más colorido. En tareas de interfaz
+cargar la skill `frontend-design:frontend-design`. Textos visibles en español dentro de `t()`/`k()`; comentarios
+y nombres de archivo en inglés. Nunca `window.confirm` (usar `askConfirm`), nunca atajos con Ctrl+Alt.
+
+**Ids estables:** los ids de entrada no se reutilizan mientras la app está abierta; las bajas se compactan solo al cargar un índice guardado.
+
+**Commits:** asunto corto en español; autor `missingus3r` (noreply, ya configurado); cierre con
+`Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>` y `Claude-Session: ...`.

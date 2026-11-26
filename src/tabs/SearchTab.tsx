@@ -1,0 +1,257 @@
+import { createEffect, createSignal, For, Match, on, onCleanup, onMount, Switch } from "solid-js";
+import { revealSelected } from "../actions";
+import * as api from "../api";
+import { formatCount } from "../format";
+import { t } from "../i18n";
+import { FileList, MarkSummary } from "../list/FileList";
+import { SEARCH_SORTS, type EntryRow, type SearchPage } from "../model";
+import { currentRow, filter, indexTick, lists, localLetters, marks, searchSort, setFilter, setSearchSort, statuses, ui, volumeReset } from "../store";
+
+const PAGE = 200;
+/** Index changes refresh the results at most this often (plus the backend's 500 ms: under 2 s). */
+const REFRESH_MS = 1500;
+
+/** Examples of the search syntax shown while the box is empty; a click adds one to the box. */
+const EXAMPLES = ["ext:pdf", "tipo:video", ">1gb", "en:Desktop", "fecha:semana"];
+
+/** The order of the results as plain words: the one in use brighter and heavier, a click picks another. */
+function SortChoice() {
+  return (
+    <span class="sort" role="radiogroup" aria-label={t("Orden de los resultados")}>
+      <span class="sort-lead">{t("ordenar por")}</span>
+      <For each={SEARCH_SORTS}>
+        {(s) => (
+          <button
+            class="sort-opt"
+            classList={{ active: searchSort() === s.key }}
+            role="radio"
+            aria-checked={searchSort() === s.key}
+            data-text={t(s.label)}
+            tabIndex={-1}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => setSearchSort(s.key)}
+          >
+            {t(s.label)}
+          </button>
+        )}
+      </For>
+    </span>
+  );
+}
+
+/**
+ * Buscar: every input runs `search` over all the volumes. Replies of an older search are dropped
+ * (by request order and by `gen`); the rest of the rows come by pages of 200 while scrolling.
+ */
+export function SearchTab() {
+  const list = lists.search;
+  const query = () => filter("search");
+
+  // Pages of the current search, by page number. `version` makes the rows reactive.
+  const pages = new Map<number, EntryRow[]>();
+  const loading = new Set<number>();
+  const [version, setVersion] = createSignal(0);
+  const [total, setTotal] = createSignal(0);
+  const [maxAlloc, setMaxAlloc] = createSignal(0);
+  const [settled, setSettled] = createSignal(true);
+  let gen = 0;
+  let seq = 0;
+  let fresh = false;
+  let listEl: HTMLDivElement | undefined;
+
+  const absorb = (rows: EntryRow[]) => {
+    let m = maxAlloc();
+    for (const r of rows) if (r.alloc > m) m = r.alloc;
+    setMaxAlloc(m);
+  };
+
+  /** Loads page `p` of the search `g`; it replaces whatever that page showed when it arrives. */
+  function fetchPage(g: number, p: number) {
+    loading.add(p);
+    api
+      .page(g, p * PAGE, PAGE)
+      .then((rows) => {
+        if (g !== gen) return;
+        loading.delete(p);
+        if (rows.length === 0) return; // a newer search took over on the backend: its reply resets everything
+        pages.set(p, rows);
+        absorb(rows);
+        setVersion((v) => v + 1);
+      })
+      .catch(() => g === gen && loading.delete(p));
+  }
+
+  /**
+   * Shows a new reply. A new query starts from scratch; a refresh (`keep`) leaves the other pages on
+   * screen and reloads them under the new `gen`, so scrolled rows never blink.
+   */
+  function show(res: SearchPage, keep: boolean) {
+    const old = keep ? [...pages.keys()].filter((p) => p !== 0 && p * PAGE < res.total) : [];
+    for (const p of [...pages.keys()]) if (!old.includes(p)) pages.delete(p);
+    loading.clear();
+    if (res.rows.length) pages.set(0, res.rows);
+    setMaxAlloc(0);
+    for (const rows of pages.values()) absorb(rows);
+    // Last, so the rows re-read the pages that are there now.
+    setVersion((v) => v + 1);
+    for (const p of old) fetchPage(res.gen, p);
+  }
+
+  /** `keep`: a refresh of the same query (index changes) keeps the selection and the scroll. */
+  async function run(q: string, keep: boolean) {
+    const my = ++seq;
+    // A refresh that overtakes a new query still has to start that query from the top.
+    if (!keep) fresh = true;
+    if (!q.trim()) {
+      gen = 0;
+      show({ gen: 0, total: 0, rows: [] }, false);
+      setTotal(0);
+      list.setCount(0);
+      list.setSelected(0);
+      setSettled(true);
+      return;
+    }
+    // A refresh leaves what is on screen (results or «Nada coincide») until its reply arrives.
+    if (!keep) setSettled(false);
+    let res: SearchPage;
+    try {
+      res = await api.search(q, searchSort());
+    } catch {
+      if (my === seq) setSettled(true);
+      return;
+    }
+    if (my !== seq || res.gen < gen) return; // a newer search is on its way or already shown
+    gen = res.gen;
+    keep = keep && !fresh;
+    fresh = false;
+    show(res, keep);
+    setTotal(res.total);
+    list.setCount(res.total);
+    if (keep) list.setSelected(Math.min(list.selected(), Math.max(0, res.total - 1)));
+    else {
+      list.setSelected(0);
+      if (listEl) listEl.scrollTop = 0;
+    }
+    setSettled(true);
+    // Pages asked for while this refresh was on its way came back empty: ask again for what is on screen.
+    if (keep) need(wanted[0], wanted[1]);
+  }
+
+  /** The last range the list asked for. */
+  let wanted: [number, number] = [0, 0];
+
+  function need(from: number, to: number) {
+    wanted = [from, to];
+    if (!gen) return;
+    for (let p = Math.floor(from / PAGE); p * PAGE < Math.min(to, total()); p++) if (!pages.has(p) && !loading.has(p)) fetchPage(gen, p);
+  }
+
+  /**
+   * Refreshes after index changes: one at a time and at most every REFRESH_MS, so a disk that changes
+   * all the time (it does) never starves a slow search or the pages that come after it.
+   */
+  let refreshing = false;
+  let dirty = false;
+  let lastRefresh = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  async function refresh() {
+    if (!query().trim()) return;
+    const wait = lastRefresh + REFRESH_MS - Date.now();
+    if (refreshing || wait > 0) {
+      dirty = true;
+      if (!refreshing && !timer) timer = setTimeout(() => ((timer = undefined), refresh()), wait);
+      return;
+    }
+    refreshing = true;
+    dirty = false;
+    lastRefresh = Date.now();
+    try {
+      await run(query(), true);
+    } finally {
+      refreshing = false;
+    }
+    if (dirty) refresh();
+  }
+  onCleanup(() => clearTimeout(timer));
+
+  const row = (i: number) => {
+    version();
+    return pages.get(Math.floor(i / PAGE))?.[i % PAGE];
+  };
+  currentRow.search = () => (total() > 0 ? row(list.selected()) : undefined);
+  onCleanup(() => delete currentRow.search);
+
+  // A new query or a new order starts from the top.
+  createEffect(on([query, searchSort], ([q]) => run(q, false)));
+  // Live changes, or a volume that finished indexing: same query, fresh rows.
+  createEffect(on(indexTick, () => void refresh(), { defer: true }));
+  // A volume's index was replaced: its old ids mean nothing, so the same query runs again, in place (the
+  // other volumes' rows and the scroll stay).
+  createEffect(on(volumeReset, () => void refresh(), { defer: true }));
+
+  onMount(() => ui.searchInput?.focus());
+
+  const filesKnown = () => Object.values(statuses()).reduce((a, s) => a + s.files, 0);
+  const stillIndexing = () => localLetters().some((l) => statuses()[l]?.phase !== "ready");
+
+  const addExample = (ex: string) => {
+    const q = query().trim();
+    setFilter("search", q ? `${q} ${ex}` : ex);
+    ui.searchInput?.focus();
+  };
+
+  return (
+    <div class="tab-body search-tab">
+      <Switch>
+        <Match when={!query().trim()}>
+          <div class="empty">
+            <p class="empty-title">{t("Escribí para buscar en {n} archivos", { n: formatCount(filesKnown()) })}</p>
+            <div class="empty-examples">
+              <For each={EXAMPLES}>
+                {(ex) => (
+                  <button class="example" tabIndex={-1} onMouseDown={(e) => e.preventDefault()} onClick={() => addExample(ex)}>
+                    {ex}
+                  </button>
+                )}
+              </For>
+            </div>
+          </div>
+        </Match>
+        <Match when={settled() && total() === 0}>
+          <div class="empty">
+            <p class="empty-title">{t("Nada coincide con «{q}»", { q: query().trim() })}</p>
+            <p class="empty-note">
+              {stillIndexing() ? t("Todavía se está analizando el disco: lo que encuentre aparece cuando termine.") : t("Probá con menos palabras o sin filtros.")}
+            </p>
+          </div>
+        </Match>
+        <Match when={total() === 0}>
+          <div class="empty" />
+        </Match>
+        <Match when={true}>
+          <div class="list-head">
+            <span class="list-caption">
+              <span>{total() === 1 ? t("1 resultado") : t("{n} resultados", { n: formatCount(total()) })}</span>
+              <SortChoice />
+            </span>
+            <MarkSummary tab="search" />
+          </div>
+          <FileList
+            ref={(e) => {
+              listEl = e;
+              ui.list = e;
+            }}
+            total={total()}
+            row={row}
+            need={need}
+            maxAlloc={maxAlloc()}
+            selected={list.selected()}
+            isMarked={(r) => marks("search").has(r.key)}
+            onSelect={(i) => list.setSelected(i)}
+            onActivate={() => revealSelected("search")}
+          />
+        </Match>
+      </Switch>
+    </div>
+  );
+}
