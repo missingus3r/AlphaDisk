@@ -1,3 +1,4 @@
+import { joinPath } from "../platform";
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { itemOf, recycleHeavy, revealSelected } from "../actions";
 import * as api from "../api";
@@ -171,7 +172,7 @@ export function ProjectsTab() {
 
   const current = () => lines()[list.selected()];
   /** Name shown for a heavy folder out of its project: «AlphaTerm\node_modules». */
-  const heavyItem = (p: ProjectRow, h: HeavyRow) => ({ ...itemOf(h.row), name: `${p.row.name}\\${h.row.name}` });
+  const heavyItem = (p: ProjectRow, h: HeavyRow) => ({ ...itemOf(h.row), name: joinPath(p.row.name, h.row.name) });
 
   function activate(i: number) {
     const ln = lines()[i];

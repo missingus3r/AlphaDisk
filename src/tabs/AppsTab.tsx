@@ -1,3 +1,4 @@
+import { isWindows } from "../platform";
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { reveal } from "../actions";
 import * as api from "../api";
@@ -136,7 +137,7 @@ export function AppsTab() {
                   <div class="app-sub">{sub(a)}</div>
                 </div>
                 <div class="app-date">{a.installDate ?? ""}</div>
-                <div class="app-size" classList={{ est: !a.fromIndex }} title={a.fromIndex ? t("Lo que ocupa su carpeta") : t("Tamaño que declara el instalador")}>
+                <div class="app-size" classList={{ est: !a.fromIndex }} title={a.fromIndex ? t("Lo que ocupa su carpeta") : isWindows() ? t("Tamaño que declara el instalador") : t("Tamaño que declara el paquete")}>
                   {a.bytes > 0 ? formatSize(a.bytes) : ""}
                 </div>
                 <div class="app-act">

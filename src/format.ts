@@ -1,4 +1,5 @@
 // Sizes, counts, relative dates and short paths, the way the interface shows them.
+import { isWindows } from "./platform";
 import { lang, t } from "./i18n";
 
 /** Thousands and decimal separators of the current language. */
@@ -70,12 +71,14 @@ export function formatRelative(mtime: number, now: number): string {
   return y === 1 ? t("hace 1 año") : t("hace {n} años", { n: y });
 }
 
-/** The user folder becomes `~`: «C:\Users\usuario\Desktop» → «~\Desktop». Windows paths compare without case. */
+/** The user folder becomes `~`: «C:\Users\usuario\Desktop» → «~\Desktop», «/home/usuario/x» → «~/x». Windows
+ * paths compare without case, Unix ones exactly. */
 export function abbreviatePath(dir: string, home: string): string {
   const h = home.replace(/[\\/]+$/, "");
   if (!h) return dir;
-  const lower = dir.toLowerCase();
-  const hl = h.toLowerCase();
+  const fold = (x: string) => (isWindows() ? x.toLowerCase() : x);
+  const lower = fold(dir);
+  const hl = fold(h);
   if (lower === hl) return "~";
   if (lower.startsWith(hl) && (dir[h.length] === "\\" || dir[h.length] === "/")) return "~" + dir.slice(h.length);
   return dir;

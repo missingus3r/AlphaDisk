@@ -76,7 +76,10 @@ pub fn fake_index_at(root: &str, files: &[(&str, u64, i64)]) -> Index {
     let mut idx = Index::new(root);
     let mut dirs: HashMap<(u32, String), u32> = HashMap::new();
     for (path, size, mtime) in files {
-        let parts: Vec<&str> = path.split('\\').skip(1).filter(|p| !p.is_empty()).collect();
+        // Unix roots (`/`, `/home`) split on `/`, drives on `\\`.
+        let sep = if root.is_empty() || root.starts_with('/') { '/' } else { '\\' };
+        let rest = if sep == '/' { path.strip_prefix(root.trim_end_matches('/')).unwrap_or(path) } else { path };
+        let parts: Vec<&str> = rest.split(sep).skip(usize::from(sep == '\\')).filter(|p| !p.is_empty()).collect();
         let Some((file, folders)) = parts.split_last() else { continue };
         let mut parent = ROOT;
         for d in folders {

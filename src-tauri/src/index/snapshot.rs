@@ -457,7 +457,16 @@ mod tests {
         assert_eq!(startup_plan(Some(&no_journal), Some(&live), Mode::Mft, 42), StartupPlan::LoadThenRescan);
     }
 
+    /// Linux: what the process holds now and at its peak (`VmRSS`, `VmHWM`), in MB.
+    #[cfg(not(windows))]
+    fn commit_mb() -> (f64, f64) {
+        let text = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let kb = |k: &str| text.lines().find_map(|l| l.strip_prefix(k)).and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<f64>().ok()).unwrap_or(0.0);
+        (kb("VmRSS:") * 1024.0 / MB, kb("VmHWM:") * 1024.0 / MB)
+    }
+
     /// Commit charge of this process now and at its peak, in MB.
+    #[cfg(windows)]
     fn commit_mb() -> (f64, f64) {
         use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
         use windows_sys::Win32::System::Threading::GetCurrentProcess;

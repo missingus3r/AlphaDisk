@@ -6,17 +6,31 @@
 use std::{fmt, io};
 
 mod boot;
+#[cfg(windows)]
 pub mod live;
 mod reader;
 mod record;
 mod runlist;
+#[cfg(windows)]
 pub mod usn;
+/// Linux has no NTFS fast mode: only the journal position a saved index carries (always `None` there).
+#[cfg(not(windows))]
+pub mod usn {
+    /// Where the journal stands: its instance and the USN its next record will get.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct JournalState {
+        pub journal_id: u64,
+        pub next_usn: i64,
+    }
+}
 #[cfg(test)]
 pub(crate) mod testkit;
 
 pub use boot::{parse_boot, NtfsGeometry};
 pub use reader::{mft_index_from_records, scan_mft, MftMeta, ROOT_RECORD};
-pub(crate) use reader::{entry_flags, read_runs, BADCLUS_RECORD};
+pub(crate) use reader::{entry_flags, BADCLUS_RECORD};
+#[cfg(windows)]
+pub(crate) use reader::read_runs;
 pub use record::{has_raw_fixups, parse_attr_list, parse_record, parse_record_fixed, DataRuns, FileName, ListRuns, RawRecord};
 pub use runlist::{decode_runlist, Extent};
 

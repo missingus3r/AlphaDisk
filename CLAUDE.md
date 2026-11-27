@@ -1,6 +1,6 @@
 # AlphaDisk
 
-Búsqueda instantánea de archivos (tipo Everything) y uso del disco (tipo WizTree) para Windows.
+Búsqueda instantánea de archivos (tipo Everything) y uso del disco (tipo WizTree) para Windows y Linux.
 Tauri 2 + Rust + SolidJS. Diseño: `docs/es/specs/2026-11-24-alphadisk-design.md`.
 
 ## Estado
@@ -86,8 +86,71 @@ selección por lista, volúmenes y progreso). Las tareas 12–17 leen `filter(ta
 Las pestañas con lista de archivos registran `currentRow[tab]` (la fila seleccionada) y pasan `isMarked` a
 `FileList`; Limpieza (tarea 16) manda a la papelera con `recycleItems` de `actions.ts`.
 
+## Linux (26/11/2026)
+
+Misma app y mismo frontend; lo que habla con el sistema tiene un archivo de Windows y uno de Linux con la misma
+interfaz (`#[cfg_attr(not(windows), path = "…_linux.rs")]` en `lib.rs`, `index/mod.rs`, `tabs/cleanup.rs`, `tabs/apps.rs`):
+`volumes_linux.rs`, `protected_linux.rs`, `shell_linux.rs`, `single_instance_linux.rs`, `index/watch_linux.rs`,
+`tabs/cleanup_linux.rs`, `tabs/apps_linux.rs`. `walk.rs` tiene un `mod sys` por sistema. La MFT y el USN
+(`index/mft/live.rs`, `usn.rs` salvo `JournalState`) y los métodos del motor que los usan son solo de Windows.
+
+- **Volúmenes = puntos de montaje** (`/`, `/boot`, `/media/usuario/USB`) de `/proc/self/mountinfo` (solo sistemas de
+  archivos de disco, montados desde su raíz, fuera de `/snap` y compañía; cada dispositivo una vez). La «letra» es el
+  punto de montaje (`norm_letter`: sin `/` final, sin pasar a mayúsculas); por defecto `/` y un `/home` aparte. El
+  índice guardado se nombra con el UUID del sistema de archivos (`/dev/disk/by-uuid`). Sin nube.
+- **Sin modo rápido ni elevación**: todo se recorre con el usuario (`pick_mode` siempre `Walk`; no hay relanzado ni
+  aviso «Modo lento»). `is_elevated` solo dice si corre como root.
+- **Índice con raíz Unix**: el nombre de la raíz de `/` es `""` (como `Index::new` recorta la barra) y `path(ROOT)` da
+  `/`; el separador sale de la raíz (`Index::sep()`: `/` si la raíz está vacía o empieza con `/`, si no `\`). En un
+  índice Unix los nombres se comparan exactos (`case_sensitive`, `name_is`, `find_path`, `Kids` y `rel_components` de
+  `walk.rs`): `a` y `A` son dos archivos y una `\` es parte de un nombre. Las reglas de ubicación
+  (`unix_location_category`) y las zonas de Proyectos (`unix_zone`) también se eligen por la raíz, no al compilar: los
+  tests de Windows con `C:\` siguen pasando en Linux.
+- **Recorrido** (`walk.rs`, `sys` de Linux): `read_dir` + `lstat` por entrada; nunca sigue links; una carpeta de otro
+  dispositivo (otro disco, `/proc`, `/sys`) se lista con `REPARSE` y no se entra. El tamaño es `st_blocks × 512`
+  (dispersos cuentan lo que usan) y un archivo con varios hardlinks cuenta sus bloques una sola vez (inodo). Sin
+  `HIDDEN`/`SYSTEM` (los nombres con punto no son «ocultos»). Fondo: clase de E/S idle + `SCHED_BATCH` (se pueden
+  deshacer sin privilegios; `nice` y `SCHED_IDLE` no).
+- **Vigía** (`index/watch_linux.rs`): inotify, un watch por carpeta, **todos puestos antes de devolver** (antes del
+  recorrido; en `/` con 43 k carpetas es una fracción de segundo). Carpetas nuevas reciben watch al aparecer; una
+  carpeta movida pierde los suyos y recibe nuevos donde cae. `IN_Q_OVERFLOW`, la raíz que se va o el límite
+  (`fs.inotify.max_user_watches`, 65.536 acá) con una carpeta nueva → `Lost`. Si el límite no alcanza al empezar,
+  `watch_walk` falla y el motor recorre el volumen de nuevo cada 15 min (línea de bench `watch failed`).
+- **Shell** (`shell_linux.rs`, GIO, el que ya trae WebKitGTK): abrir con `g_app_info_launch_default_for_uri`,
+  mostrar con `org.freedesktop.FileManager1.ShowItems` (si no, abre la carpeta), papelera con `g_file_trash`
+  (freedesktop; un disco sin papelera queda en `failed` con «Este disco no tiene papelera», nunca se borra).
+  «Desinstalar» abre App Center (`snap-store`) o GNOME Software.
+- **Zonas protegidas** (`protected_linux.rs`): `/` y cada punto de montaje, `/usr`, `/etc`, `/var`… (salvo lo de
+  adentro de `/tmp` y `/var/tmp`), `/opt`, `/snap` y los flatpaks del usuario, la papelera (`~/.local/share/Trash`,
+  `.Trash-<uid>`), `/home`, cada home, `~/.config`, `~/.cache`, `~/.local(/share)` y las carpetas XDG (ellas, no lo de
+  adentro). Mira también la carpeta real de arriba si es un link.
+- **Limpieza** (`cleanup_linux.rs`): `/tmp` y `/var/tmp` (> 1 día y nunca de otro usuario: `CleanupEnv::others`),
+  cachés de navegadores (`~/.cache/<navegador>`, `Code Cache`/`GPUCache` del perfil, Firefox y Chromium de snap),
+  cachés de herramientas, miniaturas, `/var/crash`, Descargas viejas (`XDG_DOWNLOAD_DIR`), dependencias sin uso y
+  el tamaño de la papelera («Se vacía desde Archivos»). Procesos en uso por `/proc/<pid>/comm`.
+- **Apps** (`apps_linux.rs`): paquetes de apt con entrada visible en el menú (de `/var/lib/dpkg/status` e
+  `info/<paquete>.list`, nombre del `.desktop` en el idioma del usuario, tamaño `Installed-Size`, sin carpeta), snaps
+  (`snap list`, tamaño de la imagen `.snap`, los base/core/snapd son del sistema) y flatpaks (`flatpak list`, tamaño
+  declarado: sus archivos son hardlinks a un almacén compartido). `sized_by_estimate` saltea el índice para esos.
+- **Una sola instancia**: `flock` en `$XDG_RUNTIME_DIR/alphadisk.lock` + socket `alphadisk.sock` por el que la
+  segunda pide a la primera que venga al frente.
+- **Datos**: `$XDG_DATA_HOME/AlphaDisk` (`~/.local/share/AlphaDisk`). Instalación: `./build-release.sh` →
+  `~/.local/share/AlphaDisk/versiones/<v>`, entrada `~/.local/share/applications/alphadisk.desktop` y lanzador en el
+  escritorio.
+- **Frontend**: `src/platform.ts` (el sistema sale del user agent; en los tests Node cuenta como Windows y se cambia
+  con `setOs`): `sep`, `joinPath`, `splitPath`, `pathKey`. `rowPath` de la raíz Unix es su nombre (`/`, `/home`).
+  Textos: «Archivos» en vez de «el Explorador», «Tamaño que declara el paquete». Tests: `src/linux.test.ts`.
+- **Medido** (26/11, build release, `/` con 316 k archivos en NVMe): índice 0,56 s, 49 MB de RSS, búsqueda p95 25 ms,
+  cambio en vivo ~0,2 s, índice guardado en pantalla 36 ms. Test vivo:
+  `cargo test --release --test live_linux -- --ignored --nocapture --test-threads=1`.
+- **Probar el build de Windows desde Linux** (solo tipos, no linkea): `rustup target add x86_64-pc-windows-msvc` y
+  `CARGO_TARGET_DIR=target/wincheck cargo check --target x86_64-pc-windows-msvc --tests`, con un `llvm-rc` de
+  mentira en el PATH (un script que solo crea el archivo de `/fo`): el build script de Tauri lo pide para los recursos.
+
 ## Cómo correr
 
+- Linux (Ubuntu 26.04, GNOME, Wayland): Rust con rustup en `~/.cargo/bin`, Node 22. Desarrollo sin
+  variables especiales (`npx tauri dev`; no hay elevación). WebKitGTK no tiene CDP: `scripts/cdp.mjs` es solo de Windows.
 - Rust no está en el PATH: anteponer `PATH="$HOME/.cargo/bin:$PATH"` y usar `CARGO_BUILD_JOBS=2`, siempre en primer plano.
 - Tests de Rust: `cd src-tauri && cargo test`. Interfaz: `npx vitest run` y `npx tsc --noEmit`.
 - Desarrollo: `ALPHADISK_NO_ELEVATE=1 npx tauri dev`. Con CDP: `... npx tauri dev -- -- --cdp-port 9333`, y
@@ -306,7 +369,7 @@ pasó de 109 B a **68,9 B por entrada (312 MB)**, y las búsquedas quedaron igua
 
 **Identidad:** nombre `AlphaDisk`; exe `alphadisk.exe`; crate `alphadisk`, lib `alphadisk_lib`; identificador `uy.alphadisk.app`.
 
-**Datos:** `%LOCALAPPDATA%\AlphaDisk\` (`settings.json`, `index\<serie-hex>.bin`, `webview\`, `webview-admin\`);
+**Datos:** Linux: `~/.local/share/AlphaDisk/` (mismo contenido, sin `webview-admin`). Windows: `%LOCALAPPDATA%\AlphaDisk\` (`settings.json`, `index\<serie-hex>.bin`, `webview\`, `webview-admin\`);
 `ALPHADISK_DATA_DIR` la reemplaza (pruebas). Instalación en `%LOCALAPPDATA%\AlphaDisk\versiones\<v>`. Sin tarea programada.
 
 **Elevación y disco:** manifiesto `asInvoker`; al abrir sin elevación la app se relanza con `runas`.
@@ -315,6 +378,7 @@ proceso elevado: todo va por argumentos (`--cdp-port N`, `--bench <archivo>`, `-
 elevada ignora `--cdp-port` y solo escribe el bench dentro de su carpeta de datos. El disco se abre solo
 para lectura; lo único que modifica archivos del usuario es la papelera.
 
+**Papelera (Linux):** `g_file_trash` de GIO; lo que no puede ir a la papelera queda donde está, con el motivo.
 **Papelera:** `IFileOperation` con `FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING`.
 Nunca borrar para siempre, vaciar la papelera ni ejecutar desinstaladores. Abrir archivos y mostrarlos en el
 Explorador siempre sin elevación (`IShellDispatch2::ShellExecute`); si falla, avisar, nunca caer a un `ShellExecute` elevado.

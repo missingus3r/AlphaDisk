@@ -1,4 +1,5 @@
 // Keyboard shortcuts → actions (pure: the app decides what each action does).
+import { isWindows } from "./platform";
 import { k } from "./i18n";
 import { TAB_IDS, type TabId } from "./model";
 
@@ -82,7 +83,7 @@ export function resolveKey(k: KeyInfo, focus: "search" | "list", tab: TabId): Ac
 /** Every shortcut, for the help overlay (`keys` are shown as key caps). */
 export const SHORTCUTS: { keys: string[]; label: string }[] = [
   { keys: ["↑", "↓"], label: k("Mover la selección") },
-  { keys: ["↵"], label: k("Mostrar en el Explorador") },
+  { keys: ["↵"], label: isWindows() ? k("Mostrar en el Explorador") : k("Mostrar en Archivos") },
   { keys: ["Ctrl", "↵"], label: k("Abrir") },
   { keys: [k("espacio")], label: k("Marcar o desmarcar") },
   { keys: [k("supr")], label: k("Mandar lo marcado a la papelera") },

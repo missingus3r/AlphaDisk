@@ -118,7 +118,27 @@ fn classify(name: &str, is_dir: bool) -> Option<Hit> {
 /// Where no project is looked for: `AppData` anywhere, and `Windows` and `Program Files*` at the top of a
 /// drive (installed tools ship `package.json` files there and would flood the list).
 fn is_zone(idx: &Index, id: EntryId) -> bool {
+    if idx.case_sensitive() {
+        unix_zone(idx, id)
+    } else {
+        windows_zone(idx, id)
+    }
+}
+
+fn windows_zone(idx: &Index, id: EntryId) -> bool {
     idx.lower_eq(id, "appdata") || (idx.parent(id) == ROOT && (idx.lower_eq(id, "windows") || idx.lower_starts_with(id, "program files")))
+}
+
+/// Unix volumes: the hidden app folders of a home (`.cache`, `.local`, `.config`, `.var`, `.npm`, `.cargo`, `.rustup`,
+/// `snap`… anywhere: tools keep their own `package.json` and `Cargo.toml` there), and the system and program
+/// folders at the top of the volume.
+fn unix_zone(idx: &Index, id: EntryId) -> bool {
+    let n = idx.name(id);
+    let home_tools = [".cache", ".local", ".config", ".var", ".npm", ".nvm", ".cargo", ".rustup", ".m2", ".gradle", ".vscode", ".vscode-server", ".mozilla", ".pyenv", ".bun", ".deno"];
+    if home_tools.contains(&n) || (n == "snap" && idx.parent(id) != ROOT) {
+        return true;
+    }
+    idx.parent(id) == ROOT && matches!(n, "usr" | "bin" | "sbin" | "lib" | "lib32" | "lib64" | "boot" | "etc" | "var" | "proc" | "sys" | "dev" | "run" | "opt" | "snap" | "root" | "srv")
 }
 
 /// True when `start` or a folder above it is a heavy folder, a `.git` or a zone: nothing in there can be a

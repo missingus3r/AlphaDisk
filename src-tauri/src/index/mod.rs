@@ -4,7 +4,7 @@
 //! ASCII lowercasing gives it (lowercased on the fly, see `NAME_FOLD`); only the other names keep a lowercase
 //! copy, right after the name. Children are a CSR built by `finalize`, plus a map for entries inserted
 //! afterwards. Totals are kept per folder in a dense vector.
-use crate::categories::{classify_ext, location_category, MODEL_EXTS};
+use crate::categories::{classify_ext, location_category, unix_location_category, MODEL_EXTS};
 use crate::model::{Category, CATEGORY_COUNT};
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -683,16 +683,25 @@ impl Index {
             depth += 1;
             cur = self.parent[cur as usize];
         }
-        let Some(text) = buf.strip_suffix('\0') else { return location_category(&[]) };
+        let Some(text) = buf.strip_suffix('\0') else { return self.location(&[]) };
         let mut segs: Vec<&str> = Vec::with_capacity(depth);
         segs.extend(text.rsplit('\0'));
-        location_category(&segs)
+        self.location(&segs)
+    }
+
+    /// The location rules of this index's kind of volume (a Unix root or a drive).
+    fn location(&self, segs: &[&str]) -> Option<Category> {
+        if self.case_sensitive() {
+            unix_location_category(segs)
+        } else {
+            location_category(segs)
+        }
     }
 
     /// `buf`: scratch for the lowercase name.
     fn file_category(&self, id: EntryId, dir_loc: Option<Category>, buf: &mut String) -> Category {
         let low = self.lower_into(id, buf);
-        let loc = if self.parent[id as usize] == ROOT { location_category(&[low]) } else { dir_loc };
+        let loc = if self.parent[id as usize] == ROOT { self.location(&[low]) } else { dir_loc };
         if loc == Some(Category::System) {
             return Category::System;
         }
@@ -1212,7 +1221,33 @@ impl Index {
         }
     }
 
-    /// Root name joined with the names up to the entry, separated by backslashes.
+    /// The separator of this index's paths: `/` for a Unix root (`/`, whose root name is empty, or `/home`),
+    /// `\` for a drive (`C:`) or any other root.
+    pub fn sep(&self) -> char {
+        if self.root_name.is_empty() || self.root_name.starts_with('/') {
+            '/'
+        } else {
+            '\\'
+        }
+    }
+
+    /// Unix names are case sensitive (`a` and `A` are two files); Windows names are not.
+    pub fn case_sensitive(&self) -> bool {
+        self.sep() == '/'
+    }
+
+    /// True when `id`'s name is `name` as this file system compares names (exact on Unix, any case on
+    /// Windows). `lower` is `name.to_lowercase()`, worked out once by the caller.
+    pub fn name_is(&self, id: EntryId, name: &str, lower: &str) -> bool {
+        if self.case_sensitive() {
+            self.name(id) == name
+        } else {
+            self.lower_eq(id, lower)
+        }
+    }
+
+    /// Root name joined with the names up to the entry, separated by `sep()`. The Unix root (empty root name)
+    /// is `/` itself.
     pub fn path(&self, id: EntryId) -> String {
         let mut names: Vec<&str> = Vec::new();
         let mut cur = id;
@@ -1220,11 +1255,15 @@ impl Index {
             names.push(self.name(cur));
             cur = self.parent[cur as usize];
         }
-        let mut out = String::with_capacity(self.root_name.len() + names.iter().map(|n| n.len() + 1).sum::<usize>());
+        let sep = self.sep();
+        let mut out = String::with_capacity(self.root_name.len() + 1 + names.iter().map(|n| n.len() + 1).sum::<usize>());
         out.push_str(&self.root_name);
         for n in names.iter().rev() {
-            out.push('\\');
+            out.push(sep);
             out.push_str(n);
+        }
+        if out.is_empty() {
+            out.push(sep);
         }
         out
     }
@@ -1250,11 +1289,23 @@ impl Index {
 
     pub fn find_child(&self, dir: EntryId, name: &str) -> Option<EntryId> {
         let q = name.to_lowercase();
-        self.children(dir).into_iter().find(|&c| self.lower_eq(c, &q))
+        self.children(dir).into_iter().find(|&c| self.name_is(c, name, &q))
     }
 
-    /// Resolves `root_name\a\b` (any case, `/` or `\`, optional trailing separator).
+    /// Resolves `root_name\a\b`. Windows roots: any case, `/` or `\`. Unix roots (`/home/a/b`): the exact
+    /// names and `/` only (a `\` is part of a Unix name). Both: optional trailing separator.
     pub fn find_path(&self, path: &str) -> Option<EntryId> {
+        if self.case_sensitive() {
+            let rest = path.strip_prefix(self.root_name.as_str())?;
+            if !rest.is_empty() && !rest.starts_with('/') {
+                return None;
+            }
+            let mut cur = ROOT;
+            for part in rest.split('/').filter(|p| !p.is_empty()) {
+                cur = self.children(cur).into_iter().find(|&c| self.name(c) == part)?;
+            }
+            return Some(cur);
+        }
         let norm = path.replace('/', "\\");
         let norm = norm.trim_end_matches('\\');
         let root = self.root_name.to_lowercase();
@@ -1585,6 +1636,7 @@ pub mod mft;
 pub mod reconcile;
 pub mod snapshot;
 pub mod walk;
+#[cfg_attr(not(windows), path = "watch_linux.rs")]
 pub mod watch;
 
 #[cfg(test)]

@@ -113,6 +113,16 @@ pub fn volume_serial(root: &std::path::Path) -> u32 {
     twox_hash::XxHash3_64::oneshot(path.as_bytes()) as u32
 }
 
+/// The folder a volume named `letter` is walked from (`C:` → `C:\`).
+pub fn root_of(letter: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(format!("{letter}\\"))
+}
+
+/// A volume name as the engine keeps it: `c:` → `C:`.
+pub fn norm_letter(letter: &str) -> String {
+    letter.trim().to_uppercase()
+}
+
 /// "C:" plus the cloud drives.
 pub fn default_selection(vols: &[VolumeInfo]) -> Vec<String> {
     vols.iter().filter(|v| v.letter.eq_ignore_ascii_case("C:") || v.cloud).map(|v| v.letter.clone()).collect()

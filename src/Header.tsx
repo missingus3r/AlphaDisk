@@ -2,6 +2,7 @@ import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import * as api from "./api";
 import { formatCount, formatSize } from "./format";
 import { t } from "./i18n";
+import { isWindows } from "./platform";
 import { TABS, type Crumb, type VolumeStatus } from "./model";
 import { elevated, filter, folderInfo, folderNav, headerLetter, headerStatus, setFilter, setHeaderChoice, setPickerOpen, setStatuses, setVolumeInfos, tab, ui, volumeInfos } from "./store";
 
@@ -205,7 +206,8 @@ export function Header() {
         <div class="header-figures">
           <div class="total">{formatSize(used())}</div>
           <Show when={headerStatus()}>{(s) => <StatusLine s={s()} />}</Show>
-          <Show when={!elevated()}>
+          {/* Linux has no fast mode: every volume is walked as the user, so there is nothing to ask for. */}
+          <Show when={isWindows() && !elevated()}>
             <SlowMode />
           </Show>
         </div>

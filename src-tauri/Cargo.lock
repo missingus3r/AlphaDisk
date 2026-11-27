@@ -36,6 +36,8 @@ dependencies = [
 name = "alphadisk"
 version = "0.2.0"
 dependencies = [
+ "gio",
+ "libc",
  "memchr",
  "rayon",
  "serde",

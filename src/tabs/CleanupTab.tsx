@@ -1,3 +1,4 @@
+import { sep, splitPath } from "../platform";
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { recycleItems, reveal, rowPath } from "../actions";
 import * as api from "../api";
@@ -22,9 +23,9 @@ type Line = { kind: "head"; g: CleanupGroup } | { kind: "item"; g: CleanupGroup;
 
 /** What the user sees an item as: its last names («Default\Cache\Cache_Data»). */
 function labelOf(g: CleanupGroup, r: EntryRow): string {
-  const parts = rowPath(r).split("\\").filter(Boolean);
+  const parts = splitPath(rowPath(r));
   const n = g.key === "tool-cache" ? (GENERIC.test(r.name) ? 2 : 1) : (NAME_PARTS[g.key] ?? 1);
-  return parts.slice(-n).join("\\");
+  return parts.slice(-n).join(sep());
 }
 
 const itemOf = (g: CleanupGroup, r: EntryRow): Item => ({ key: r.key, path: rowPath(r), name: labelOf(g, r), alloc: r.alloc, volume: r.volume, cloud: r.cloud });

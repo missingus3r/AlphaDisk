@@ -25,11 +25,18 @@
 //! Index replacement (ruling R6): every time a volume's whole index is replaced (a new full pass over a
 //! saved or older index) its `epoch` goes up. Rows kept by `search`/`page` from an older epoch come back
 //! `deleted` with nothing of the new index in them, and the window gets `index-changed` with `reset`.
+#[cfg(windows)]
 use crate::index::mft::live::{VolumeHandle, VolumeReader};
-use crate::index::mft::usn::{gather, gather_counted, query_journal, recent_changes, watch_usn, JournalState, UsnEnd};
+#[cfg(windows)]
+use crate::index::mft::usn::{gather, gather_counted, query_journal, recent_changes, watch_usn, UsnEnd};
+use crate::index::mft::usn::JournalState;
+#[cfg(windows)]
 use crate::index::mft::{scan_mft, MftError, MftMeta, NtfsGeometry};
+#[cfg(windows)]
 use crate::index::reconcile::{apply_batch, Fresh};
-use crate::index::snapshot::{self, startup_plan, SnapshotHeader, StartupPlan};
+use crate::index::snapshot::{self, SnapshotHeader};
+#[cfg(windows)]
+use crate::index::snapshot::{startup_plan, StartupPlan};
 use crate::index::walk::{apply_path_changes, list_dir_metas, list_trees, new_dirs, scan_walk, set_background, stat_all, stat_path, under_cloud_internal};
 use crate::index::watch::{watch_walk, WalkEvent};
 use crate::index::{EntryId, Index, ScanProgress, ROOT};
@@ -37,7 +44,8 @@ use crate::model::{AppStatus, Category, EntryRow, Mode, Phase, SearchPage, SortK
 use crate::query::{parse, Clock};
 use crate::search::{merge, search};
 use crate::settings::Settings;
-use crate::volumes::{alloc_unit, capacity_free, cluster_size, default_selection, list_volumes, volume_now, volume_serial};
+use crate::volumes::{alloc_unit, capacity_free, cluster_size, default_selection, list_volumes, norm_letter, root_of, volume_now, volume_serial};
+#[cfg(windows)]
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -50,10 +58,13 @@ pub const FIRST_PAGE: usize = 200;
 const PROGRESS_MS: u64 = 100;
 const CHANGED_MS: u64 = 500;
 const RESCAN_SECS: u64 = 15 * 60;
+#[cfg(windows)]
 /// An MFT volume without a USN journal gets a new full pass this often.
 const NO_JOURNAL_RESCAN_SECS: u64 = 10 * 60;
+#[cfg(windows)]
 /// After the scan, the end of the journal before it is replayed (what NTFS may not have written yet).
 const REPLAY_BYTES: i64 = 1 << 20;
+#[cfg(windows)]
 /// Folders unknown to the index are read up to this many levels up.
 const PARENT_ROUNDS: usize = 8;
 /// A journal lost within this long of being followed waits this long before the new full pass. Walked volumes
@@ -78,6 +89,7 @@ enum Live {
 }
 
 /// How a fast-mode pass ended.
+#[cfg(windows)]
 enum Pass {
     /// The journal was lost, or there is none: a new full pass.
     Again,
@@ -225,7 +237,34 @@ fn write<T>(l: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
     l.write().unwrap_or_else(|e| e.into_inner())
 }
 
+/// System time plus the local offset from UTC in seconds, DST included (`localtime_r`'s `tm_gmtoff`).
+#[cfg(not(windows))]
+pub(crate) fn system_clock() -> Clock {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    // SAFETY: a zeroed `tm` is a valid out buffer and `t` lives through the call.
+    let off = unsafe {
+        let t = now as libc::time_t;
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() {
+            0
+        } else {
+            tm.tm_gmtoff as i32
+        }
+    };
+    Clock { now, utc_offset_secs: off }
+}
+
+/// What this process holds that is its own (`RssAnon` + `VmSwap` of `/proc/self/status`): the Linux side of
+/// Windows' `PrivateUsage`.
+#[cfg(not(windows))]
+fn private_bytes() -> u64 {
+    let text = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let kb = |key: &str| text.lines().find_map(|l| l.strip_prefix(key)).and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok()).unwrap_or(0);
+    (kb("RssAnon:") + kb("VmSwap:")) * 1024
+}
+
 /// System time plus the local offset from UTC in seconds, DST included.
+#[cfg(windows)]
 pub(crate) fn system_clock() -> Clock {
     use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
@@ -243,6 +282,7 @@ pub(crate) fn system_clock() -> Clock {
 }
 
 /// What this process has committed (`PrivateUsage`): with the page file off, what counts against the limit.
+#[cfg(windows)]
 fn private_bytes() -> u64 {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -258,7 +298,8 @@ fn private_bytes() -> u64 {
 }
 
 fn root_name_of(root: &Path) -> String {
-    root.to_string_lossy().trim_end_matches('\\').to_string()
+    // `C:\` → `C:`, `/home/` → `/home`, and `/` → `` (the Unix root, like `Index::new`).
+    root.to_string_lossy().trim_end_matches(['\\', '/']).to_string()
 }
 
 /// Row for `id`. Never panics: deleted ids give a `deleted` row (ids are never reused) and ids out of
@@ -278,7 +319,8 @@ fn entry_row(idx: &Index, vol: &Vol, id: EntryId) -> Option<EntryRow> {
     Some(EntryRow {
         key: ((vol.pos as u64) << 32) | id as u64,
         id,
-        name: if id == ROOT { idx.root_name().to_string() } else { idx.name(id).to_string() },
+        // The root row is named as its path: `C:`, `/home`, and `/` for the Unix root (whose root name is empty).
+        name: if id == ROOT { idx.path(ROOT) } else { idx.name(id).to_string() },
         dir: if id == ROOT { String::new() } else { idx.path(idx.parent(id)) },
         is_dir,
         size,
@@ -311,8 +353,9 @@ fn gone_row(vol: &Vol, id: EntryId) -> EntryRow {
 }
 
 /// Fast mode (the MFT) needs admin, NTFS and a local volume; everything else is walked.
+/// Linux has no fast mode (an NTFS disk there is walked like any other).
 pub fn pick_mode(elevated: bool, fs: &str, cloud: bool) -> Mode {
-    if elevated && !cloud && fs.eq_ignore_ascii_case("NTFS") {
+    if cfg!(windows) && elevated && !cloud && fs.eq_ignore_ascii_case("NTFS") {
         Mode::Mft
     } else {
         Mode::Walk
@@ -506,9 +549,10 @@ impl Engine {
 
     /// Every missing volume that is there now starts again from scratch (`add_volume`), with its info read anew:
     /// serial (which names its saved index), whether it is a cloud drive, and so its mode. Its index, if it had
-    /// one, is saved first, and the window is told its rows are gone (`reset`). A drive root (`X:\`) must be
-    /// among the mounted volumes and still selected; any other root (a folder, in tests) is there when the
-    /// folder exists. Returns how many started.
+    /// one, is saved first, and the window is told its rows are gone (`reset`). A volume's own root (`X:\`, or a
+    /// mount point on Linux: `root_of` its name) must be among the mounted volumes and still selected (an
+    /// unmounted mount point can leave its empty folder behind); any other root (a folder, in tests) is there
+    /// when the folder exists. Returns how many started.
     pub(crate) fn retry_missing(self: &Arc<Self>) -> usize {
         let missing: Vec<Arc<Vol>> = self.active_vols().into_iter().filter(|v| v.missing.load(Ordering::SeqCst)).collect();
         if missing.is_empty() {
@@ -518,10 +562,9 @@ impl Engine {
         let selected = lock(&self.selected).clone();
         let mut started = 0;
         for v in missing {
-            let root = v.root.to_string_lossy();
-            let drive_root = root.len() == 3 && root.ends_with(":\\");
+            let drive_root = v.root == root_of(&v.letter);
             let (cloud, mode) = if drive_root {
-                if !selected.iter().any(|s| s.eq_ignore_ascii_case(&v.letter)) {
+                if !selected.iter().any(|s| norm_letter(s) == v.letter) {
                     continue;
                 }
                 let Some((cloud, fs)) = volume_now(&known, &v.letter) else { continue };
@@ -571,14 +614,14 @@ impl Engine {
     fn apply_selection(self: &Arc<Self>, letters: Vec<String>) -> Vec<String> {
         let mut want: Vec<String> = Vec::new();
         for l in letters {
-            let l = l.trim().to_uppercase();
+            let l = norm_letter(&l);
             if !l.is_empty() && !want.contains(&l) {
                 want.push(l);
             }
         }
         *lock(&self.selected) = want.clone();
         for v in self.active_vols() {
-            if !want.contains(&v.letter.to_uppercase()) {
+            if !want.contains(&norm_letter(&v.letter)) {
                 Self::stop(&v);
             }
         }
@@ -588,7 +631,7 @@ impl Engine {
                 let info = known.iter().find(|k| k.letter.eq_ignore_ascii_case(l));
                 let cloud = info.is_some_and(|k| k.cloud);
                 let mode = pick_mode(self.elevated, info.map_or("", |k| k.fs.as_str()), cloud);
-                self.add_volume(l, PathBuf::from(format!("{l}\\")), cloud, mode);
+                self.add_volume(l, root_of(l), cloud, mode);
             }
         }
         want
@@ -777,7 +820,7 @@ impl Engine {
 
     /// Indexes `root` under `letter` in `mode`; an MFT volume that cannot be read is walked instead.
     fn add_volume(self: &Arc<Self>, letter: &str, root: PathBuf, cloud: bool, mode: Mode) {
-        let letter = letter.to_uppercase();
+        let letter = norm_letter(letter);
         if let Some(old) = self.find_active(&letter) {
             Self::stop(&old);
         }
@@ -845,6 +888,7 @@ impl Engine {
             return;
         }
         // The saved index goes on screen first, before anything is read from the volume.
+        #[cfg_attr(not(windows), allow(unused_mut, unused_variables))]
         let mut saved = self.load_snapshot(&vol, &cancel);
         #[cfg(test)]
         while self.hold_scans.load(Ordering::SeqCst) && !cancel.load(Ordering::Relaxed) {
@@ -879,7 +923,10 @@ impl Engine {
                 }
             };
             // Copied out first: the status lock must not be held while scanning (progress takes it).
+            #[cfg_attr(not(windows), allow(unused_variables))]
             let mode = lock(&vol.status).mode;
+            // Linux never picks the MFT (`pick_mode`): every volume is walked.
+            #[cfg(windows)]
             if mode == Mode::Mft {
                 match self.mft_pass(&vol, &cancel, &on_progress, started, saved.take()) {
                     Pass::Again => continue,
@@ -960,6 +1007,16 @@ impl Engine {
                         return;
                     }
                 }
+                // Linux: inotify could not watch every folder (the user's watch limit): the volume is walked
+                // again every 15 minutes instead of following it live.
+                #[cfg(not(windows))]
+                Err(e) => {
+                    self.bench(&format!("watch failed {} ({e})", vol.letter), 0, 0, 0);
+                    if !Self::pause(&cancel, RESCAN_SECS) {
+                        return;
+                    }
+                }
+                #[cfg(windows)]
                 Err(_) => return,
             }
         }
@@ -1092,6 +1149,7 @@ impl Engine {
         !cancel.load(Ordering::Relaxed)
     }
 
+    #[cfg(windows)]
     /// Fast mode. A saved index the journal can bring up to date (`saved` with `LoadThenCatchUp`) is caught
     /// up from its position; otherwise the MFT is read and installed. Then the journal is followed until the
     /// volume is stopped (`Done`), the journal is lost or missing (`Again`), or the MFT cannot be read
@@ -1141,6 +1199,7 @@ impl Engine {
         self.follow(vol, h, geo, state, at, cancel, None)
     }
 
+    #[cfg(windows)]
     /// Follows the journal from `from`, reconciling what changed, until the volume is stopped (`Done`) or the
     /// journal is lost (`Again`: a new full pass). `at` is kept at the USN the index has every change up to
     /// (what a save writes). `catch_up_to`: a saved index being brought up to date; it is reported `Ready` and
@@ -1229,6 +1288,7 @@ impl Engine {
         }
     }
 
+    #[cfg(windows)]
     /// Right after the scan: re-reads through NTFS the records it could not parse (written while it read
     /// them) and the files it put under the root because their folder was one of those, then replays the
     /// end of the journal before the scan (changes NTFS may not have written to the disk yet).
@@ -1260,6 +1320,7 @@ impl Engine {
         }
     }
 
+    #[cfg(windows)]
     /// Applies re-read records under the write lock. Folders the index does not know yet are read as well
     /// (up to `PARENT_ROUNDS` levels), and the names waiting for them under the root go back in place.
     fn reconcile_usn(&self, vol: &Vol, h: &VolumeHandle, geo: &NtfsGeometry, mut batch: Vec<Fresh>) -> bool {
@@ -1473,7 +1534,7 @@ mod tests {
         let page = e.search("foto", SortKey::Match);
         assert_eq!(page.total, 1);
         assert_eq!((page.rows[0].name.as_str(), page.rows[0].deleted), ("foto1.jpg", false));
-        assert_eq!(page.rows[0].dir, format!("{}\\pics", root_name_of(t.path())));
+        assert_eq!(page.rows[0].dir, format!("{}{}pics", root_name_of(t.path()), std::path::MAIN_SEPARATOR));
         let s = e.status().volumes.remove(0);
         assert!(matches!(s.phase, Phase::Loading | Phase::Scanning) && !s.up_to_date, "still before the scan: {s:?}");
         let load = bench_lines(&log, "snapshot load T:");
@@ -1664,7 +1725,7 @@ mod tests {
         let r = &page.rows[0];
         assert_eq!(r.volume, "T:");
         assert_eq!(r.name, "foto1.jpg");
-        assert_eq!(r.dir, format!("{}\\pics", root_name_of(t.path())));
+        assert_eq!(r.dir, format!("{}{}pics", root_name_of(t.path()), std::path::MAIN_SEPARATOR));
         assert!(!r.cloud && !r.deleted);
         let d = e.search("pics", SortKey::Match);
         assert!(d.rows[0].is_dir && d.rows[0].alloc >= 5000);
@@ -1976,7 +2037,14 @@ mod tests {
         e.shutdown();
     }
 
+    /// A mount point with nothing behind it.
+    #[cfg(not(windows))]
+    fn free_letter() -> String {
+        format!("/alphadisk-no-existe-{}", std::process::id())
+    }
+
     /// A drive letter with no volume behind it.
+    #[cfg(windows)]
     fn free_letter() -> String {
         // SAFETY: plain query without arguments.
         let mask = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
@@ -1985,6 +2053,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn mode_is_mft_only_for_elevated_local_ntfs() {
         assert_eq!(pick_mode(true, "NTFS", false), Mode::Mft);
         assert_eq!(pick_mode(true, "ntfs", false), Mode::Mft);
@@ -2032,6 +2101,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn mft_volume_that_cannot_be_opened_falls_back_to_walk() {
         let data = tempfile::tempdir().unwrap();
         let rec = Arc::new(Rec::default());
