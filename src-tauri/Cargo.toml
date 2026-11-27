@@ -1,6 +1,6 @@
 [package]
 name = "alphadisk"
-version = "0.2.0"
+version = "0.2.1"
 description = "AlphaDisk: búsqueda instantánea de archivos y uso del disco"
 edition = "2021"
 
