@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// New AlphaDisk version: bumps the number, tags it in git, builds and installs it.
+// New AlphaDisk version: bumps the number, tags it in git, builds, installs and publishes it.
 //
 //   node scripts/release.mjs              → 0.3.0 → 0.3.1 (patch, the default)
 //   node scripts/release.mjs --minor      → 0.3.0 → 0.4.0
@@ -8,8 +8,11 @@
 //
 // Steps: 1) bumps `version` in package.json, src-tauri/tauri.conf.json, src-tauri/Cargo.toml and Cargo.lock;
 // 2) commit "Versión X" (only those files) and annotated tag vX; 3) builds; 4) installs
-// (scripts/install.mjs). If the build or the install fails, it undoes the commit and tag it created
-// (they are local and freshly made) and leaves the files as they were. Never pushes.
+// (scripts/install.mjs); 5) publishes it (app-versions: pushes main and the tag by name, never --all or --tags, and
+// writes the version in the versions repo, so the other computer updates itself). Before step 1 it asks
+// app-versions whether this version may be made here (on main, not behind GitHub, the tag free). If the build or
+// the install fails, it undoes the commit and tag it created (local and freshly made) and leaves the files as they
+// were. If only publishing fails, the version stays installed and the command to retry is printed.
 //
 // If `src-tauri/target/release/alphadisk(.exe)` is open (an old AlphaDisk running from there),
 // it can't be overwritten: it builds into `src-tauri/target/prueba` and installs from there.
@@ -19,6 +22,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { APP_ID, runVersionsTool, versionsTool } from "./app-versions.mjs";
 
 /** Next version: patch, minor or major. */
 function bumpVersion(version, kind) {
@@ -94,6 +98,16 @@ if (kind) {
   } catch {
     /* doesn't exist: fine */
   }
+  // Making a version publishes it (app-versions): before touching anything, may this version be made here?
+  // Without app-versions set up on this computer, no version.
+  if (!versionsTool("publish.mjs")) {
+    console.error("Falta el repo de versiones en esta PC (app-versions): clonarlo y correr `node bin/setup.mjs`. No se cambió nada.");
+    process.exit(1);
+  }
+  if (runVersionsTool("publish.mjs", [APP_ID, "--preflight", "--version", version, "--repo", repo]) !== 0) {
+    console.error("\nNo se sacó la versión. No se cambió nada.");
+    process.exit(1);
+  }
   const dirty = git("status", "--porcelain").split("\n").filter(Boolean);
   if (dirty.length) {
     console.log(`Ojo: hay ${dirty.length} cambios sin commitear. Quedan afuera del commit de la versión, pero el exe se compila con ellos.`);
@@ -125,5 +139,15 @@ try {
 } catch (e) {
   undo();
   console.error(`\nNo se pudo compilar o instalar: ${e.message ?? e}`);
+  process.exit(1);
+}
+
+// --- 3) Publish: push main and the tag, and write the version in app-versions ---
+// Already installed here: if publishing fails, the version stays (no undo) and can be published again.
+if (kind && runVersionsTool("publish.mjs", [APP_ID, "--version", version, "--repo", repo]) !== 0) {
+  console.error(
+    `\nAlphaDisk ${version} quedó instalada en esta PC pero no se publicó. Para reintentar:\n` +
+      `  node "${versionsTool("publish.mjs")}" ${APP_ID} --version ${version} --repo "${repo}"`,
+  );
   process.exit(1);
 }

@@ -18,6 +18,7 @@ pub mod shell;
 #[cfg_attr(not(windows), path = "single_instance_linux.rs")]
 pub mod single_instance;
 pub mod tabs;
+pub mod updates;
 #[cfg_attr(not(windows), path = "volumes_linux.rs")]
 pub mod volumes;
 
@@ -113,7 +114,10 @@ pub fn run() {
             commands::recycle,
             commands::open_recycle_bin,
             commands::open_apps_settings,
-            commands::set_marked
+            commands::set_marked,
+            updates::update_status,
+            updates::update_retry,
+            updates::update_open_log
         ])
         // The engine compacts an index only while the window is unfocused (nobody is looking at its rows).
         .on_window_event(|window, event| {
@@ -143,6 +147,8 @@ pub fn run() {
                 win = win.additional_browser_args(&format!("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --remote-debugging-port={port}"));
             }
             win.build()?;
+            // app-versions: a few seconds later, is there a newer version to update to (never elevated)?
+            updates::start(app.handle().clone());
             Ok(())
         })
         .build(tauri::generate_context!())

@@ -440,6 +440,39 @@ kbd {
 /* The installed version, in the bottom-right corner (package.json, bumped by scripts/release.mjs). */
 .app-version { margin-left: auto; color: var(--fg-faint); font-variant-numeric: tabular-nums; }
 
+/* Update notice (app-versions): floats over the right end of the bottom bar, the one thing there with a shadow. */
+.update-notice {
+  position: fixed;
+  right: calc(var(--pad) - 6px);
+  bottom: 46px;
+  z-index: 30;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  max-width: min(440px, calc(100vw - 32px));
+  padding: 10px 8px 10px 14px;
+  border-radius: 10px;
+  background: var(--float);
+  box-shadow: var(--shadow);
+  font-size: 12.5px;
+  color: var(--fg-dim);
+}
+.update-notice .un-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--fg-2); }
+.update-notice.updating .un-dot { animation: un-pulse 1.4s ease-in-out infinite; }
+.update-notice.installed .un-dot { background: var(--ok); }
+.update-notice.blocked .un-dot { background: var(--warn); }
+.update-notice.failed .un-dot { background: var(--danger); }
+.update-notice .un-text { flex: 1 1 220px; min-width: 0; line-height: 1.4; color: var(--fg); }
+.update-notice .un-step { color: var(--fg-dim); }
+.update-notice .un-btn { flex: none; border: 0; background: none; padding: 2px 6px; border-radius: 5px; font: inherit; color: var(--fg-2); cursor: pointer; white-space: nowrap; }
+.update-notice .un-btn:hover, .update-notice .un-close:hover { background: var(--lift-2); color: var(--fg); }
+.update-notice .un-close { flex: none; border: 0; background: none; padding: 1px 6px; border-radius: 5px; font: inherit; font-size: 14px; line-height: 1; color: var(--fg-dim); cursor: pointer; }
+.update-notice .un-changes { position: absolute; right: 0; bottom: calc(100% + 8px); width: 380px; max-height: 280px; overflow: auto; padding: 12px 14px; border-radius: 10px; background: var(--float); box-shadow: var(--shadow); color: var(--fg-2); user-select: text; }
+.update-notice .un-changes-title { font-weight: 600; color: var(--fg); margin-bottom: 8px; }
+.update-notice .un-changes ul { margin: 0; padding-left: 16px; display: grid; gap: 4px; }
+@keyframes un-pulse { 50% { opacity: 0.3; } }
+
 /* ── Help overlay and confirmation: they float, so they get the one soft shadow ── */
 
 .modal-backdrop { position: fixed; inset: 0; z-index: 40; background: rgba(0, 0, 0, 0.5); display: grid; place-items: center; }
@@ -548,6 +581,7 @@ kbd {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .update-notice.updating .un-dot { animation: none; }
   .cell { transition: none; }
   .cell.analyzing { animation: none; opacity: 0.8; }
 }

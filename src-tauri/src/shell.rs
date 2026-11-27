@@ -122,7 +122,12 @@ struct Launch<'a> {
     dir: &'a str,
     /// Empty: the default verb (what a double click does).
     verb: &'a str,
+    /// `SW_SHOWNORMAL`, or `SW_HIDE` for a helper program (its console never shows).
+    show: i32,
 }
+
+const SHOW: i32 = windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+const HIDE: i32 = windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 /// Runs `l` without elevation: through the desktop when this process is elevated, directly otherwise.
 fn launch(l: Launch) -> Result<(), String> {
@@ -140,24 +145,30 @@ fn launch(l: Launch) -> Result<(), String> {
 pub fn open_unelevated(path: &str) -> Result<(), String> {
     let p = shell_path(&existing(path)?);
     let dir = p.rfind('\\').map(|i| &p[..(i + 1).max(3)]).unwrap_or("").to_string();
-    launch(Launch { file: &p, args: "", dir: &dir, verb: "" })
+    launch(Launch { file: &p, args: "", dir: &dir, verb: "", show: SHOW })
 }
 
 /// Shows `path` selected in an Explorer window (`explorer.exe /select,"<path>"`), never elevated.
 pub fn reveal_unelevated(path: &str) -> Result<(), String> {
     let p = shell_path(&existing(path)?);
     let args = format!("/select,\"{p}\"");
-    launch(Launch { file: &explorer(), args: &args, dir: "", verb: "open" })
+    launch(Launch { file: &explorer(), args: &args, dir: "", verb: "open", show: SHOW })
 }
 
 /// Windows' Recycle Bin folder, never elevated.
 pub fn open_recycle_bin() -> Result<(), String> {
-    launch(Launch { file: &explorer(), args: "shell:RecycleBinFolder", dir: "", verb: "open" })
+    launch(Launch { file: &explorer(), args: "shell:RecycleBinFolder", dir: "", verb: "open", show: SHOW })
 }
 
 /// Settings › Apps › Installed apps, never elevated.
 pub fn open_apps_settings() -> Result<(), String> {
-    launch(Launch { file: "ms-settings:appsfeatures", args: "", dir: "", verb: "open" })
+    launch(Launch { file: "ms-settings:appsfeatures", args: "", dir: "", verb: "open", show: SHOW })
+}
+
+/// Runs `program` with the command line `args` in `dir`, hidden and never elevated (app-versions' check, which may
+/// build: files built as admin would belong to Administrators). `args` is already quoted (`updates::command_line`).
+pub fn run_hidden_unelevated(program: &str, args: &str, dir: &str) -> Result<(), String> {
+    launch(Launch { file: program, args, dir, verb: "open", show: HIDE })
 }
 
 /// A VARIANT that frees what it holds.
@@ -223,13 +234,12 @@ unsafe fn launch_from_desktop(l: &Launch) -> Result<(), String> {
     if GetWindowThreadProcessId(hwnd as isize as _, &mut pid) != 0 && pid != 0 {
         AllowSetForegroundWindow(pid);
     }
-    let show = Var::int(windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL);
+    let show = Var::int(l.show);
     shell.ShellExecute(&BSTR::from(l.file), &Var::text(l.args).0, &Var::text(l.dir).0, &Var::text(l.verb).0, &show.0).map_err(|e| e.message())
 }
 
 unsafe fn launch_here(l: &Launch) -> Result<(), String> {
     use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     let (file, args, dir, verb) = (wide(l.file), wide(l.args), wide(l.dir), wide(l.verb));
     let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
     info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
@@ -238,7 +248,7 @@ unsafe fn launch_here(l: &Launch) -> Result<(), String> {
     info.lpFile = file.as_ptr();
     info.lpParameters = if l.args.is_empty() { std::ptr::null() } else { args.as_ptr() };
     info.lpDirectory = if l.dir.is_empty() { std::ptr::null() } else { dir.as_ptr() };
-    info.nShow = SW_SHOWNORMAL;
+    info.nShow = l.show;
     if ShellExecuteExW(&mut info) != 0 {
         return Ok(());
     }
