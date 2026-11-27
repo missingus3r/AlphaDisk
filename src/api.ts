@@ -6,6 +6,8 @@ import type { AppRow, AppStatus, CatTotal, CleanupGroup, EntryRow, FolderPage, I
 export const volumes = () => invoke<VolumeInfo[]>("volumes");
 export const setVolumes = (letters: string[]) => invoke<void>("set_volumes", { letters });
 export const status = () => invoke<AppStatus>("status");
+/** Tells the engine whether anything is marked: it never compacts an index while something is. */
+export const setMarked = (any: boolean) => invoke<void>("set_marked", { any });
 /** Relaunches as admin (Windows asks first); this window closes if accepted. `false`: the user said no. */
 export const elevate = () => invoke<boolean>("elevate");
 /** First page (200 rows) of a new search; every call bumps `gen` and cancels the previous one. */

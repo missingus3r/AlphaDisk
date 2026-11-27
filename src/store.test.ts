@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { marksAfterReset, type Item } from "./store";
+import { anyMarked, clearMarks, markAll, marksAfterReset, toggleMark, type Item } from "./store";
 
 const item = (key: number, path: string, volume?: string): Item => ({ key, path, name: path.split("\\").pop()!, alloc: 1, volume });
 
@@ -18,5 +18,20 @@ describe("a volume's index replaced", () => {
   test("marks of other volumes stay the same map", () => {
     const marks = new Map<number, Item>([[1, item(1, "C:\\a.txt", "C:")]]);
     expect(marksAfterReset(marks, "G:")).toBe(marks);
+  });
+});
+
+describe("anyMarked", () => {
+  test("anyMarked follows every tab", () => {
+    const it = item(7, "C:\\x.bin", "C:");
+    expect(anyMarked()).toBe(false);
+    toggleMark("search", it);
+    expect(anyMarked()).toBe(true);
+    toggleMark("search", it);
+    expect(anyMarked()).toBe(false);
+    markAll("cleanup", [it]);
+    expect(anyMarked()).toBe(true);
+    clearMarks();
+    expect(anyMarked()).toBe(false);
   });
 });

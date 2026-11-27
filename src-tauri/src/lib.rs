@@ -89,8 +89,17 @@ pub fn run() {
             commands::check_protected,
             commands::recycle,
             commands::open_recycle_bin,
-            commands::open_apps_settings
+            commands::open_apps_settings,
+            commands::set_marked
         ])
+        // The engine compacts an index only while the window is unfocused (nobody is looking at its rows).
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Focused(focused) = event {
+                if let Some(engine) = window.app_handle().try_state::<Arc<engine::Engine>>() {
+                    engine.set_focused(*focused);
+                }
+            }
+        })
         .setup(move |app| {
             let engine = engine::Engine::new(paths::data_dir(), Arc::new(commands::AppSink(app.handle().clone())), elevated);
             engine.set_bench(bench);

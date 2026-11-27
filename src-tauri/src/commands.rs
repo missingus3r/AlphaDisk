@@ -55,6 +55,12 @@ pub async fn status(engine: State<'_, Arc<Engine>>) -> Result<AppStatus, String>
     blocking(&engine, |e| e.status()).await
 }
 
+/// The window has something marked in any tab (`any`) or nothing: an index is never compacted while it does.
+#[tauri::command]
+pub fn set_marked(engine: State<'_, Arc<Engine>>, any: bool) {
+    engine.set_marked(any);
+}
+
 /// «Abrir como admin»: starts an elevated copy (Windows asks first) that replaces this instance, which then
 /// closes. `false` when the user said no: nothing changes.
 #[tauri::command]

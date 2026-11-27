@@ -257,6 +257,29 @@ mod tests {
         idx
     }
 
+    #[test]
+    fn compacted_keeps_live_entries_in_order() {
+        let idx = sample();
+        assert!(idx.tombstones() > 0 && idx.dead_bytes() > 0, "the sample removes and renames");
+        let back = idx.compacted().unwrap();
+        let live = live_ids(&idx);
+        assert_eq!(back.len(), live.len());
+        assert!(!back.needs_compaction() && back.tombstones() == 0 && back.dead_bytes() == 0);
+        assert_eq!(back.unit(), idx.unit());
+        // Same order, new ids: the n-th live entry is entry n.
+        for (new, &old) in live.iter().enumerate() {
+            let new = new as EntryId;
+            assert_eq!(back.path(new), idx.path(old));
+            assert_eq!(back.name_lower(new), idx.name_lower(old));
+            assert_eq!((back.size(new), back.alloc(new), back.mtime(new)), (idx.size(old), idx.alloc(old), idx.mtime(old)));
+            assert_eq!((back.category(new), back.is_dir(new)), (idx.category(old), idx.is_dir(old)));
+            if back.is_dir(new) {
+                assert_eq!(back.subtree(new), idx.subtree(old), "{}", idx.path(old));
+                assert_eq!(back.children(new).len(), idx.children(old).len(), "{}", idx.path(old));
+            }
+        }
+    }
+
     fn live_ids(idx: &Index) -> Vec<EntryId> {
         (0..idx.len() as EntryId).filter(|&id| idx.is_live(id)).collect()
     }

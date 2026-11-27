@@ -1,5 +1,6 @@
 import { homeDir } from "@tauri-apps/api/path";
-import { createMemo, createSignal, Match, onCleanup, onMount, Show, Switch } from "solid-js";
+import { createEffect, createMemo, createSignal, Match, on, onCleanup, onMount, Show, Switch } from "solid-js";
+import { anyMarked } from "./store";
 import { markSelected, openSelected, recycleFrom, revealSelected } from "./actions";
 import * as api from "./api";
 import { hasTipo, toggleTipo } from "./categories";
@@ -160,6 +161,8 @@ function onKey(e: KeyboardEvent) {
 }
 
 export default function App() {
+  // The engine compacts an index only when nothing is marked (a compaction would drop the marks).
+  createEffect(on(anyMarked, (m) => void api.setMarked(m).catch(() => {})));
   // Nothing is drawn until the first status arrives (it says whether this is the first run).
   const [loaded, setLoaded] = createSignal(false);
 

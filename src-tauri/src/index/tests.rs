@@ -566,3 +566,38 @@ fn big_files_keep_their_size() {
     idx.write_to(&mut bytes).unwrap();
     assert_eq!(Index::read_from(&mut bytes.as_slice()).unwrap().big.len(), 3);
 }
+
+#[test]
+fn compaction_thresholds() {
+    let file = |name: &str| NewEntry { parent: ROOT, name, size: 1, alloc: 1, mtime: 0, flags: Flags::default() };
+    // The root plus 99 files: 100 slots, so a quarter is 25 tombstones.
+    let mut idx = Index::new("C:");
+    let files: Vec<EntryId> = (0..99).map(|i| idx.add(file(&format!("f{i}.txt")))).collect();
+    idx.finalize();
+    assert_eq!(idx.len(), 100);
+    for &id in &files[..24] {
+        idx.remove(id);
+    }
+    assert!(!idx.needs_compaction(), "24 of 100");
+    idx.remove(files[24]);
+    assert!(idx.needs_compaction(), "25 of 100");
+    assert_eq!(idx.tombstones(), 25);
+
+    // No tombstones: names left behind by renames count too.
+    let mut idx = Index::new("C:");
+    let f = idx.add(file("a.txt"));
+    for i in 0..20 {
+        idx.add(file(&format!("archivo-{i}.txt")));
+    }
+    idx.finalize();
+    assert!(!idx.needs_compaction());
+    let mut n = 0;
+    while !idx.needs_compaction() {
+        n += 1;
+        assert!(n < 1000, "renames never reached a quarter of the arena");
+        idx.rename(f, ROOT, &format!("un-nombre-bastante-largo-{n}.txt"));
+    }
+    assert_eq!(idx.tombstones(), 0);
+    assert!(idx.dead_bytes() > 0);
+    assert!(idx.compacted().unwrap().dead_bytes() == 0 && !idx.compacted().unwrap().needs_compaction());
+}

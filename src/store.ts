@@ -114,6 +114,8 @@ export function unmark(id: TabId, keys: Iterable<number>): void {
 export function clearMarks(id?: TabId): void {
   for (const t of id ? [id] : TAB_IDS) if (marks(t).size) markSignals[t][1](new Map());
 }
+/** Whether any tab has something marked (the engine never compacts an index while one does). */
+export const anyMarked = (): boolean => TAB_IDS.some((t) => marks(t).size > 0);
 /** Drops, in every tab, the marks of the volume whose index was replaced. */
 function dropMarksOf(letter: string): void {
   for (const t of TAB_IDS) {

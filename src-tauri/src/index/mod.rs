@@ -205,6 +205,10 @@ pub struct Index {
     /// Children added after the last `finalize`, or moved by `rename`.
     extra: HashMap<EntryId, Vec<EntryId>>,
     change: u64,
+    /// Entries marked deleted since this index was built (each one of a removed subtree counts).
+    tombstones: usize,
+    /// Arena bytes left behind by `rename` (the old name and its lowercase copy).
+    dead_bytes: usize,
     /// MFT mode only (empty in walk mode). MFT record → its first (primary) entry, `NO_LINK` when none;
     /// dense, indexed by record number.
     rec_first: Vec<u32>,
@@ -393,6 +397,8 @@ impl Index {
             csr_list: vec![],
             extra: HashMap::new(),
             change: 0,
+            tombstones: 0,
+            dead_bytes: 0,
             rec_first: vec![],
             rec_more: HashMap::new(),
             entry_rec: vec![],
@@ -749,6 +755,7 @@ impl Index {
                 self.apply_up(parent, &t, false);
             }
             self.flags[i] |= Flags::DELETED;
+            self.tombstones += 1;
         } else {
             let t = self.totals[self.dir_ord(i as u32).unwrap() as usize].clone();
             self.apply_up(parent, &t, false);
@@ -756,6 +763,7 @@ impl Index {
             while let Some(d) = stack.pop() {
                 stack.extend(self.children(d));
                 self.flags[d as usize] |= Flags::DELETED;
+                self.tombstones += 1;
                 if let Some(o) = self.dir_ord(d) {
                     self.totals[o as usize] = Totals::default();
                 }
@@ -808,6 +816,12 @@ impl Index {
         }
         // New name and its copy, if it needs one (appended to the arena; the old bytes stay as garbage until a
         // compaction).
+        let old_copy = match self.cat[i] & NAME_BITS {
+            NAME_COPY => self.name_len[i] as usize,
+            NAME_COPY_LEN => self.low_len.get(&id).copied().unwrap_or(0) as usize,
+            _ => 0,
+        };
+        self.dead_bytes += self.name_len[i] as usize + old_copy;
         let live = self.finalized();
         let at = append_name(&mut self.arena, new_name, live);
         self.name_off[i] = at.off;
@@ -1046,6 +1060,40 @@ impl Index {
     /// Counter bumped on every live mutation (insert, remove, update_size, rename).
     pub fn change_count(&self) -> u64 {
         self.change
+    }
+    /// Entries marked deleted since this index was built.
+    pub fn tombstones(&self) -> usize {
+        self.tombstones
+    }
+    /// Arena bytes `rename` left behind.
+    pub fn dead_bytes(&self) -> usize {
+        self.dead_bytes
+    }
+    /// Whether a quarter or more of the slots are tombstones, or of the arena is left-behind names: then a
+    /// `compacted` copy is worth its moment of double memory.
+    pub fn needs_compaction(&self) -> bool {
+        (self.tombstones > 0 && self.tombstones * 4 >= self.len()) || (self.dead_bytes > 0 && self.dead_bytes * 4 >= self.arena.len())
+    }
+    /// The live entries only, as a reload would leave them (new ids, no tombstones, no left-behind names):
+    /// `write_to` on a scoped thread into a pipe, read back by `read_from`. There is never a serialized copy in
+    /// memory: the peak is the two indexes and `write_to`'s id map.
+    pub fn compacted(&self) -> io::Result<Index> {
+        let (reader, writer) = io::pipe()?;
+        std::thread::scope(|s| {
+            let wrote = s.spawn(move || {
+                let mut w = io::BufWriter::with_capacity(1 << 20, writer);
+                self.write_to(&mut w)?;
+                w.flush()
+            });
+            let mut r = io::BufReader::with_capacity(1 << 20, reader);
+            let read = Index::read_from(&mut r);
+            // Dropped before waiting: a reader that stopped early must not leave the writer blocked on a full pipe.
+            drop(r);
+            let wrote = wrote.join().map_err(|_| io::Error::other("compaction writer panicked"))?;
+            let idx = read?;
+            wrote?;
+            Ok(idx)
+        })
     }
     pub fn root_name(&self) -> &str {
         &self.root_name
@@ -1453,6 +1501,8 @@ impl Index {
             csr_list: vec![],
             extra: HashMap::new(),
             change: 0,
+            tombstones: 0,
+            dead_bytes: 0,
             rec_first: vec![],
             rec_more: HashMap::new(),
             entry_rec,

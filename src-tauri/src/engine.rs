@@ -64,6 +64,10 @@ const LOST_PAUSE_SECS: u64 = 60;
 const SAVE_SECS: u64 = 10 * 60;
 /// A selected volume that is not there (a drive not mounted yet, a USB disk out) is looked for this often.
 const MISSING_RETRY_SECS: u64 = 60;
+/// An index is compacted only after the window has been unfocused this long (and nothing is marked).
+const COMPACT_IDLE_SECS: u64 = 120;
+/// How often `housekeeping` checks whether an index needs compacting.
+const COMPACT_CHECK_SECS: u64 = 15;
 
 /// How following a walked volume ended.
 enum Live {
@@ -186,6 +190,15 @@ pub struct Engine {
     saving: Mutex<()>,
     /// Cloud drives are walked again this often (milliseconds; shorter in tests).
     rescan_ms: AtomicU64,
+    /// Since when the window has been unfocused; `None` while it has the focus (it starts focused).
+    unfocused_since: Mutex<Option<Instant>>,
+    /// The window has something marked: no compaction then (it would drop the marks).
+    marked: AtomicBool,
+    /// Unfocused time before a compaction (milliseconds; shorter in tests).
+    idle_ms: AtomicU64,
+    /// Tests: runs between building a compacted copy and swapping it in (to change the index meanwhile).
+    #[cfg(test)]
+    before_swap: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Tests: volumes wait before their scan (after loading their saved index) while this is set.
     #[cfg(test)]
     hold_scans: AtomicBool,
@@ -357,6 +370,11 @@ impl Engine {
             closing: AtomicBool::new(false),
             saving: Mutex::new(()),
             rescan_ms: AtomicU64::new(RESCAN_SECS * 1000),
+            unfocused_since: Mutex::new(None),
+            marked: AtomicBool::new(false),
+            idle_ms: AtomicU64::new(COMPACT_IDLE_SECS * 1000),
+            #[cfg(test)]
+            before_swap: Mutex::new(None),
             #[cfg(test)]
             hold_scans: AtomicBool::new(false),
             #[cfg(test)]
@@ -394,10 +412,82 @@ impl Engine {
             if tick % MISSING_RETRY_SECS == 0 {
                 self.retry_missing();
             }
+            if tick % COMPACT_CHECK_SECS == 0 {
+                self.compact_if_idle();
+            }
             if tick % SAVE_SECS == 0 {
                 self.save_snapshots();
             }
         }
+    }
+
+    /// The window got or lost the focus (`WindowEvent::Focused`).
+    pub fn set_focused(&self, focused: bool) {
+        let mut since = lock(&self.unfocused_since);
+        if focused {
+            *since = None;
+        } else if since.is_none() {
+            *since = Some(Instant::now());
+        }
+    }
+
+    /// The window has something marked (`any`) or nothing.
+    pub fn set_marked(&self, any: bool) {
+        self.marked.store(any, Ordering::SeqCst);
+    }
+
+    /// Compacts every index that needs it (`Index::needs_compaction`), only while nobody is using the window: it
+    /// has been unfocused for `idle_ms` and nothing is marked, and only volumes with no pass running (`Ready`).
+    /// The copy is built under the read lock (searches go on) and swapped in under the write lock as a new epoch,
+    /// unless the index changed meanwhile: then the copy is dropped and the next check tries again. Returns how
+    /// many were compacted.
+    pub(crate) fn compact_if_idle(&self) -> usize {
+        let idle = lock(&self.unfocused_since).is_some_and(|t| t.elapsed().as_millis() as u64 >= self.idle_ms.load(Ordering::Relaxed));
+        if !idle || self.marked.load(Ordering::SeqCst) {
+            return 0;
+        }
+        let mut done = 0;
+        for v in self.active_vols() {
+            if lock(&v.status).phase != Phase::Ready {
+                continue;
+            }
+            let started = Instant::now();
+            let (copy, epoch, change, tombstones, dead) = {
+                let g = read(&v.index);
+                let Some(idx) = g.as_ref() else { continue };
+                if !idx.needs_compaction() {
+                    continue;
+                }
+                let (epoch, change) = (v.epoch.load(Ordering::SeqCst), idx.change_count());
+                match idx.compacted() {
+                    Ok(c) => (c, epoch, change, idx.tombstones(), idx.dead_bytes()),
+                    Err(e) => {
+                        self.bench(&format!("compact failed {} ({e})", v.letter), started.elapsed().as_millis() as u64, 0, 0);
+                        continue;
+                    }
+                }
+            };
+            #[cfg(test)]
+            if let Some(f) = lock(&self.before_swap).take() {
+                f();
+            }
+            let (files, heap) = (copy.subtree(ROOT).files, copy.heap_bytes());
+            let old = {
+                let mut g = write(&v.index);
+                let same = v.epoch.load(Ordering::SeqCst) == epoch && g.as_ref().is_some_and(|i| i.change_count() == change);
+                if !same {
+                    continue;
+                }
+                v.epoch.store(next_epoch(), Ordering::SeqCst);
+                g.replace(copy)
+            };
+            // The old index is freed outside the lock.
+            drop(old);
+            self.sink.reset(&v.letter);
+            self.bench(&format!("compact {}: - {tombstones} tombstones, {dead} dead bytes", v.letter), started.elapsed().as_millis() as u64, files, heap);
+            done += 1;
+        }
+        done
     }
 
     /// The volume's root is not there (a drive not mounted, a folder gone): Error «no disponible», never up to
@@ -1682,6 +1772,101 @@ mod tests {
         assert!(rec.resets.lock().unwrap().iter().any(|l| l == "T:"), "the old slot's rows are gone");
         assert_eq!(e.status().volumes.len(), 1);
         assert_eq!(e.search("foto", SortKey::Match).total, 1);
+        e.shutdown();
+    }
+
+    /// Changes a volume's index under its write lock (what a live change does).
+    fn with_index_mut(e: &Engine, letter: &str, f: impl FnOnce(&mut Index)) {
+        let v = e.find_active(letter).expect("an active volume");
+        let mut g = write(&v.index);
+        f(g.as_mut().expect("an index"));
+    }
+
+    /// T: with `foto0.jpg` … `foto39.jpg`, indexed; the folder is returned with the engine.
+    fn forty_photos() -> (Arc<Engine>, Arc<Rec>, tempfile::TempDir, tempfile::TempDir) {
+        let (e, rec, d) = engine();
+        let t = tempfile::tempdir().unwrap();
+        for i in 0..40 {
+            fs::write(t.path().join(format!("foto{i}.jpg")), b"x").unwrap();
+        }
+        e.add_root("T:", t.path().to_path_buf(), false);
+        wait_phase(&e, "T:", Phase::Ready);
+        (e, rec, d, t)
+    }
+
+    /// Removes `foto{i}.jpg` for every `i` in `range` from T:'s index (the files stay on the disk).
+    fn remove_photos(e: &Engine, range: std::ops::Range<usize>) {
+        with_index_mut(e, "T:", |idx| {
+            for i in range {
+                let id = idx.find_child(ROOT, &format!("foto{i}.jpg")).unwrap();
+                idx.remove(id);
+            }
+        });
+    }
+
+    fn photo_names(e: &Engine) -> Vec<String> {
+        let mut v: Vec<String> = e.search("foto", SortKey::Name).rows.iter().map(|r| r.name.clone()).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn idle_compaction_gives_the_same_listing_with_new_ids() {
+        let (e, rec, _d, _t) = forty_photos();
+        remove_photos(&e, 0..15);
+        let want = photo_names(&e);
+        assert_eq!(want.len(), 25);
+        let epoch = e.with_index_epoch("T:", |_, ep| ep).unwrap();
+        rec.resets.lock().unwrap().clear();
+        e.set_focused(false);
+        e.idle_ms.store(0, Ordering::SeqCst);
+        assert_eq!(e.compact_if_idle(), 1);
+        assert_eq!(photo_names(&e), want);
+        assert!(e.with_index_epoch("T:", |_, ep| ep).unwrap() > epoch, "a new epoch: old ids are gone");
+        assert_eq!(e.with_index("T:", |idx| idx.len()).unwrap(), 26);
+        assert_eq!(rec.resets.lock().unwrap().as_slice(), ["T:"]);
+        e.shutdown();
+    }
+
+    #[test]
+    fn compaction_waits_for_focus_marks_and_scans() {
+        let (e, _rec, _d, _t) = forty_photos();
+        e.idle_ms.store(0, Ordering::SeqCst);
+        e.set_focused(false);
+        remove_photos(&e, 0..9);
+        assert_eq!(e.compact_if_idle(), 0, "9 tombstones of 41 slots");
+        remove_photos(&e, 9..15);
+        e.set_focused(true);
+        assert_eq!(e.compact_if_idle(), 0, "the window has the focus");
+        e.set_focused(false);
+        e.set_marked(true);
+        assert_eq!(e.compact_if_idle(), 0, "something is marked");
+        e.set_marked(false);
+        let v = e.find_active("T:").unwrap();
+        e.update(&v, |s| s.phase = Phase::Scanning);
+        assert_eq!(e.compact_if_idle(), 0, "a pass is running");
+        e.update(&v, |s| s.phase = Phase::Ready);
+        assert_eq!(e.compact_if_idle(), 1);
+        e.shutdown();
+    }
+
+    #[test]
+    fn a_change_during_compaction_keeps_the_index() {
+        use crate::index::{Flags, NewEntry};
+        let (e, rec, _d, _t) = forty_photos();
+        remove_photos(&e, 0..15);
+        rec.resets.lock().unwrap().clear();
+        let e2 = e.clone();
+        *lock(&e.before_swap) = Some(Box::new(move || {
+            with_index_mut(&e2, "T:", |idx| {
+                idx.insert(NewEntry { parent: ROOT, name: "nuevo.jpg", size: 1, alloc: 1, mtime: 0, flags: Flags::default() });
+            });
+        }));
+        e.set_focused(false);
+        e.idle_ms.store(0, Ordering::SeqCst);
+        assert_eq!(e.compact_if_idle(), 0, "the copy is older than the index: dropped");
+        assert_eq!(e.search("nuevo", SortKey::Match).total, 1);
+        assert!(rec.resets.lock().unwrap().is_empty());
         e.shutdown();
     }
 
