@@ -184,36 +184,32 @@ function Breadcrumbs(props: { crumbs: Crumb[]; go?: (id: number) => void }) {
 }
 
 /**
- * Tab title, the big figures (in Buscar every local disk, elsewhere the total of the header volume) and the indexing
- * status on the left; free space, the volume selector and the top box (search in Buscar, filter elsewhere) on the right.
+ * The same in every tab: the title (with the path and size of the folder shown in Carpetas and the Mapa), the disks
+ * with their figures side by side and the indexing status on the left; the volume selector and the top box (search
+ * in Buscar, filter elsewhere) on the right.
  */
 export function Header() {
   const title = () => t(TABS.find((x) => x.id === tab())!.title);
-  const used = () => {
-    // Carpetas and the Mapa: the folder shown, not the whole volume.
-    const f = folderInfo();
-    if (tab() === "folders" && f) return f.alloc;
-    const m = mapInfo();
-    if (tab() === "map" && m) return m.alloc;
-    const s = headerStatus();
-    return s ? Math.max(0, s.capacity - s.free) : 0;
-  };
+  // Carpetas and the Mapa: the folder they show.
+  const place = () => (tab() === "folders" ? folderInfo() : tab() === "map" ? mapInfo() : null);
+  const nav = () => (tab() === "map" ? mapNav : folderNav);
 
   return (
     <section class="header">
       <div class="header-main">
         <div class="header-title">
           <span>{title()}</span>
-          <Show when={tab() === "folders" && folderInfo()}>{(f) => <Breadcrumbs crumbs={f().crumbs} go={folderNav.go} />}</Show>
-          <Show when={tab() === "map" && mapInfo()}>{(m) => <Breadcrumbs crumbs={m().crumbs} go={mapNav.go} />}</Show>
-        </div>
-        <Show when={tab() === "search"}>
-          <DiskCards />
-        </Show>
-        <div class="header-figures">
-          <Show when={tab() !== "search"}>
-            <div class="total">{formatSize(used())}</div>
+          <Show when={place()}>
+            {(p) => (
+              <>
+                <Breadcrumbs crumbs={p().crumbs} go={nav().go} />
+                <span class="place-size">{formatSize(p().alloc)}</span>
+              </>
+            )}
           </Show>
+        </div>
+        <DiskCards />
+        <div class="header-figures">
           <Show when={headerStatus()}>{(s) => <StatusLine s={s()} />}</Show>
           {/* Linux has no fast mode: every volume is walked as the user, so there is nothing to ask for. */}
           <Show when={isWindows() && !elevated()}>
@@ -223,8 +219,6 @@ export function Header() {
       </div>
       <div class="header-side">
         <div class="header-volume">
-          {/* Buscar already shows it in big. */}
-          <Show when={tab() !== "search" && headerStatus()}>{(s) => <span class="free">{t("{size} libres", { size: formatSize(s().free) })}</span>}</Show>
           <VolumeMenu />
         </div>
         {/* The Mapa has no list to filter: the box keeps its place (the header does not jump) but is not there. */}

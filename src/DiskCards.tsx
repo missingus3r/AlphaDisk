@@ -8,7 +8,10 @@ import { headerLetter, setHeaderChoice, setVolumeInfos, statuses, volumeInfos } 
 /** Free space of the disks that are not indexed only comes with `volumes()`: read it again this often. */
 const VOLUMES_MS = 60_000;
 
-/** A column of the row: the disk, its total in big, a thin bar of what is used, used, free and the percent free in its color. */
+/**
+ * A row of the table: the disk, then its total, used, free and percent free side by side like widgets (the
+ * columns line up with the other rows), and under the figures a thin bar of what is used.
+ */
 function Disk(props: { c: DiskCard }) {
   const c = () => props.c;
   const level = () => freeLevel(c().free, c().capacity);
@@ -32,21 +35,21 @@ function Disk(props: { c: DiskCard }) {
           <span class="disk-label">{c().label || t("Disco local")}</span>
         </Show>
       </span>
-      <span class="disk-total">{formatSize(c().capacity)}</span>
+      <span class="disk-fig">{formatSize(c().capacity)}</span>
+      <span class="disk-fig">{formatSize(c().used)}</span>
+      <span class="disk-fig">{formatSize(c().free)}</span>
+      <span class={`disk-fig disk-free ${level()}`}>
+        <span class="disk-dot" />
+        {t("{n} %", { n: freePercent(c().free, c().capacity) })}
+      </span>
       <span class="disk-bar" aria-hidden="true">
         <span class={`disk-fill ${level()}`} style={{ width: `${usedShare()}%` }} />
-      </span>
-      <span class="disk-meta">{t("{size} usados", { size: formatSize(c().used) })}</span>
-      <span class="disk-meta">{t("{size} libres", { size: formatSize(c().free) })}</span>
-      <span class={`disk-free ${level()}`}>
-        <span class="disk-dot" />
-        {t("{n} % libre", { n: freePercent(c().free, c().capacity) })}
       </span>
     </button>
   );
 }
 
-/** Buscar's header: «Todos» and every local disk in big (Drive adds no room of its own). */
+/** Every tab's header: «Todos» and every local disk (Drive adds no room of its own), one row each, under one line of labels. */
 export function DiskCards() {
   onMount(() => {
     const timer = setInterval(() => {
@@ -59,7 +62,14 @@ export function DiskCards() {
   });
   return (
     <div class="disks">
-      {/* By position: the statuses change many times a second while indexing, and the columns stay put. */}
+      <div class="disks-head" aria-hidden="true">
+        <span />
+        <span>{t("Total")}</span>
+        <span>{t("Usado")}</span>
+        <span>{t("Libre")}</span>
+        <span>{t("% libre")}</span>
+      </div>
+      {/* By position: the statuses change many times a second while indexing, and the rows stay put. */}
       <Index each={diskCards(volumeInfos(), statuses())}>{(c) => <Disk c={c()} />}</Index>
     </div>
   );

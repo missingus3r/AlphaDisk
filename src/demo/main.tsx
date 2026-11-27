@@ -22,7 +22,8 @@ function handler(cmd: string, payload?: unknown): unknown {
     case "plugin:path|resolve_directory":
       return HOME;
     case "volumes":
-      return VOLUMES;
+      // `one`: a computer with a single local disk (no «Todos» row).
+      return params.has("one") ? VOLUMES.filter((v) => v.letter !== "D:") : VOLUMES;
     case "status":
       return statusOf(indexing);
     case "update_status":

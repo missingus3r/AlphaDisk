@@ -5,6 +5,13 @@ Tauri 2 + Rust + SolidJS. Diseño: `docs/es/specs/2026-11-24-alphadisk-design.md
 
 ## Estado
 
+**Después de la 0.2.1 (27/11/2026, sin versión todavía):** el encabezado es el mismo en las 8 pestañas: `DiskCards`
+pasa a ser una tabla con una fila por disco («Todos» primero si hay más de uno) y las cifras lado a lado como widgets
+(Total · Usado · Libre · % libre, columnas alineadas con `subgrid`, barra fina debajo). Se fue la cifra grande de lo
+usado de las otras pestañas (mostraba otro número que Buscar) y el «N libres» de la derecha; Carpetas y el Mapa
+ponen el tamaño de la carpeta al lado de la ruta (`.place-size`). El selector de disco va a la altura del título.
+En `demo.html`, `?one` simula una PC con un solo disco.
+
 **0.2.1 (27/11/2026):** Buscar abre con los discos en grande (`DiskCards.tsx`, lógica en `disks.ts`: «Todos» y cada
 disco local sin Drive; total, usados, libres y % libre en verde ≥ 25 %, amarillo ≥ 10 %, rojo debajo; el % se
 redondea para abajo para no contradecir el color; un disco solo no tiene «Todos») y, con el cuadro vacío, los 100
