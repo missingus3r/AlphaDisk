@@ -5,7 +5,7 @@ import { formatCount, formatSize } from "./format";
 import { t } from "./i18n";
 import { isWindows } from "./platform";
 import { TABS, type Crumb, type VolumeStatus } from "./model";
-import { elevated, filter, folderInfo, folderNav, headerLetter, headerStatus, setFilter, setHeaderChoice, setPickerOpen, setStatuses, setVolumeInfos, tab, ui, volumeInfos } from "./store";
+import { elevated, filter, folderInfo, folderNav, headerLetter, headerStatus, mapInfo, mapNav, setFilter, setHeaderChoice, setPickerOpen, setStatuses, setVolumeInfos, tab, ui, volumeInfos } from "./store";
 
 /**
  * Without admin the volumes are walked folder by folder (slow mode). The button asks Windows for admin:
@@ -146,8 +146,8 @@ function VolumeMenu() {
   );
 }
 
-/** Where Carpetas is: the volume and its folders as plain links with a faint chevron; the last one is the folder shown. */
-function Breadcrumbs(props: { crumbs: Crumb[] }) {
+/** Where Carpetas or the Mapa is: the volume and its folders as plain links with a faint chevron; the last one is the folder shown. */
+function Breadcrumbs(props: { crumbs: Crumb[]; go?: (id: number) => void }) {
   // A deep path keeps the volume and the last three steps; what is between collapses into «…».
   const shown = () => {
     const c = props.crumbs;
@@ -170,7 +170,7 @@ function Breadcrumbs(props: { crumbs: Crumb[] }) {
                   classList={{ current: c().id === props.crumbs[props.crumbs.length - 1].id }}
                   tabIndex={-1}
                   onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => folderNav.go?.(c().id)}
+                  onClick={() => props.go?.(c().id)}
                 >
                   {c().name}
                 </button>
@@ -190,9 +190,11 @@ function Breadcrumbs(props: { crumbs: Crumb[] }) {
 export function Header() {
   const title = () => t(TABS.find((x) => x.id === tab())!.title);
   const used = () => {
-    // Carpetas: the folder shown, not the whole volume.
+    // Carpetas and the Mapa: the folder shown, not the whole volume.
     const f = folderInfo();
     if (tab() === "folders" && f) return f.alloc;
+    const m = mapInfo();
+    if (tab() === "map" && m) return m.alloc;
     const s = headerStatus();
     return s ? Math.max(0, s.capacity - s.free) : 0;
   };
@@ -202,7 +204,8 @@ export function Header() {
       <div class="header-main">
         <div class="header-title">
           <span>{title()}</span>
-          <Show when={tab() === "folders" && folderInfo()}>{(f) => <Breadcrumbs crumbs={f().crumbs} />}</Show>
+          <Show when={tab() === "folders" && folderInfo()}>{(f) => <Breadcrumbs crumbs={f().crumbs} go={folderNav.go} />}</Show>
+          <Show when={tab() === "map" && mapInfo()}>{(m) => <Breadcrumbs crumbs={m().crumbs} go={mapNav.go} />}</Show>
         </div>
         <Show when={tab() === "search"}>
           <DiskCards />
@@ -224,7 +227,8 @@ export function Header() {
           <Show when={tab() !== "search" && headerStatus()}>{(s) => <span class="free">{t("{size} libres", { size: formatSize(s().free) })}</span>}</Show>
           <VolumeMenu />
         </div>
-        <label class="searchbox">
+        {/* The Mapa has no list to filter: the box keeps its place (the header does not jump) but is not there. */}
+        <label class="searchbox" classList={{ away: tab() === "map" }}>
           <svg class="searchbox-icon" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
             <circle cx="7" cy="7" r="4.5" />
             <path d="M10.5 10.5l3 3" />

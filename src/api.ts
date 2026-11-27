@@ -1,7 +1,7 @@
 // Typed wrappers over the Tauri commands and events of `src-tauri/src/commands.rs`.
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { AppRow, AppStatus, CatTotal, CleanupGroup, EntryRow, FolderPage, IndexChanged, LargePage, ProjectRow, RecycleReport, SearchPage, SortKey, VolumeInfo, VolumeStatus } from "./model";
+import type { AppRow, AppStatus, CatTotal, CleanupGroup, EntryRow, FolderPage, IndexChanged, LargePage, MapPage, ProjectRow, RecycleReport, SearchPage, SortKey, VolumeInfo, VolumeStatus } from "./model";
 
 export const volumes = () => invoke<VolumeInfo[]>("volumes");
 export const setVolumes = (letters: string[]) => invoke<void>("set_volumes", { letters });
@@ -24,6 +24,10 @@ export const types = (letter: string) => invoke<CatTotal[]>("types", { letter })
  */
 export const folder = (letter: string, id: number | undefined, epoch: number | undefined, filter: string) =>
   invoke<FolderPage | null>("folder", { letter, id: id ?? null, epoch: epoch ?? null, filter });
+
+/** «Mapa»: the blocks under a folder of a volume (at most `maxNodes`); `id` and `epoch` as in `folder`. `null`: not indexed. */
+export const treemap = (letter: string, id: number | undefined, epoch: number | undefined, maxNodes: number) =>
+  invoke<MapPage | null>("treemap", { letter, id: id ?? null, epoch: epoch ?? null, maxNodes });
 
 /** «Proyectos»: the code projects of a volume whose folder matches `filter`, the largest first. */
 export const projects = (letter: string, filter: string) => invoke<ProjectRow[]>("projects", { letter, filter });

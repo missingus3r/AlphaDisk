@@ -31,6 +31,7 @@ const SHOTS = [
   ["projects", `tab=projects&click=${e(".row.proj@modelo-prediccion;.row.proj@api-pagos")}`],
   ["cleanup", `tab=cleanup&click=${e(".cl-head@Descargas viejas")}`],
   ["apps", "tab=apps"],
+  ["map", "tab=map"],
 ];
 
 mkdirSync(out, { recursive: true });

@@ -264,6 +264,7 @@ kbd {
   cursor: text;
   transition: background-color 120ms, box-shadow 120ms;
 }
+.searchbox.away { visibility: hidden; }
 .searchbox:focus-within { background: var(--lift-2); box-shadow: inset 0 -2px 0 rgba(236, 236, 239, 0.5); }
 .searchbox-icon { flex: none; fill: none; stroke: var(--fg-faint); stroke-width: 1.5; stroke-linecap: round; }
 .searchbox:focus-within .searchbox-icon { stroke: var(--fg-dim); }
@@ -410,6 +411,17 @@ kbd {
   cursor: pointer;
 }
 .example:hover { background: var(--lift-2); color: var(--fg); }
+
+/* ── Mapa: the canvas takes the room left; one quiet line under it says what the mouse is on ─── */
+
+.map-wrap { position: relative; flex: 1; min-height: 120px; overflow: hidden; outline: none; border-radius: 4px; }
+.map-canvas { display: block; }
+.map-empty { position: absolute; inset: 0; }
+.map-info { flex: none; display: flex; align-items: baseline; gap: 18px; min-height: 30px; padding-top: 9px; font-size: 12.5px; color: var(--fg-dim); white-space: nowrap; }
+.map-path { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--fg-2); }
+.map-size { flex: none; font-weight: 600; color: var(--fg); }
+.map-kind { flex: none; color: var(--fg-dim); }
+.map-hint { color: var(--fg-faint); }
 
 /* ── Shortcut bar ───────────────────────────────────────────────────────────── */
 

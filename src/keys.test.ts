@@ -32,14 +32,20 @@ describe("focus on the list", () => {
     expect(list(key("ArrowUp"))).toEqual({ type: "move", by: -1 });
   });
 
-  test("1 to 7 pick the tabs in TabId order", () => {
+  test("1 to 8 pick the tabs in TabId order", () => {
     TAB_IDS.forEach((tab, i) => expect(list(key(String(i + 1)))).toEqual({ type: "tab", tab }));
-    expect(TAB_IDS).toEqual(["search", "large", "folders", "types", "projects", "cleanup", "apps"]);
+    expect(TAB_IDS).toEqual(["search", "large", "folders", "types", "projects", "cleanup", "apps", "map"]);
   });
 
-  test("Backspace goes up only in Carpetas", () => {
+  test("Backspace goes up only in Carpetas and the Mapa", () => {
     expect(list(key("Backspace"), "folders")).toEqual({ type: "up" });
+    expect(list(key("Backspace"), "map")).toEqual({ type: "up" });
     expect(list(key("Backspace"), "search")).toEqual({ type: "none" });
+  });
+
+  test("Esc goes up in the Mapa (it has no box to clear)", () => {
+    expect(list(key("Escape"), "map")).toEqual({ type: "up" });
+    expect(list(key("Escape"), "folders")).toEqual({ type: "clear" });
   });
 
   test("other non-printable keys do nothing", () => {
@@ -101,6 +107,8 @@ test("the bottom bar shows only what works in the tab", () => {
   expect(bar("cleanup")).toEqual(["mover", "mostrar", "marcar", "papelera", "filtrar", "atajos"]);
   expect(bar("types")).toEqual(["mover", "mostrar", "filtrar", "atajos"]);
   expect(bar("apps")).toEqual(["mover", "mostrar", "filtrar", "atajos"]);
+  // The Mapa has no list to move through and no box to filter.
+  expect(bar("map")).toEqual(["mostrar", "papelera", "subir", "atajos"]);
 });
 
 test("the help lists every shortcut with a label", () => {

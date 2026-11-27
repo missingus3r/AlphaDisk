@@ -6,7 +6,7 @@ import App from "../App";
 import { TAB_IDS, type SortKey, type TabId } from "../model";
 import { setFilter, setFolderPos, setSearchSort, setTab } from "../store";
 import "../styles.css";
-import { APPS, cleanupOf, folderIdByPath, folderPage, HOME, LARGE_ALL_TOTAL, largeRows, projectsOf, searchRows, statusOf, typesOf, VOLUMES } from "./data";
+import { APPS, cleanupOf, folderIdByPath, folderPage, HOME, LARGE_ALL_TOTAL, largeRows, mapPage, projectsOf, searchRows, statusOf, typesOf, VOLUMES } from "./data";
 
 const params = new URLSearchParams(location.search);
 const indexing = params.has("indexing");
@@ -50,6 +50,8 @@ function handler(cmd: string, payload?: unknown): unknown {
       return typesOf();
     case "folder":
       return folderPage((a?.id as number | null) ?? null, String(a?.filter ?? ""));
+    case "treemap":
+      return mapPage((a?.id as number | null) ?? null);
     case "projects":
       return projectsOf(String(a?.filter ?? ""));
     case "cleanup":

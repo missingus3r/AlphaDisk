@@ -193,13 +193,21 @@ export interface FolderPos {
 }
 export const [folderPos, setFolderPos] = createSignal<FolderPos | undefined>(undefined);
 
+/** The folder the Mapa shows, like Carpetas: path and totals for the header, grid and legend, and its moves. */
+export const [mapInfo, setMapInfo] = createSignal<FolderInfo | null>(null);
+export const mapNav: { up?: () => void; go?: (id: number) => void } = {};
+/** The folder the Mapa shows (`undefined`: the root), kept while the Mapa is not on screen (see `FolderPos`). */
+export const [mapPos, setMapPos] = createSignal<FolderPos | undefined>(undefined);
+
 /**
- * The index of `letter` was replaced: its marks go (in every tab), Carpetas goes back to the root if it was in
- * that volume, and the views hear about it (`volumeReset`).
+ * The index of `letter` was replaced: its marks go (in every tab), Carpetas and the Mapa go back to the root if
+ * they were in that volume, and the views hear about it (`volumeReset`).
  */
 export function handleReset(letter: string): void {
   dropMarksOf(letter);
   const pos = folderPos();
   if (pos && sameVolume(pos.letter, letter)) setFolderPos(undefined);
+  const mp = mapPos();
+  if (mp && sameVolume(mp.letter, letter)) setMapPos(undefined);
   setVolumeReset((r) => ({ letter, n: (r?.n ?? 0) + 1 }));
 }

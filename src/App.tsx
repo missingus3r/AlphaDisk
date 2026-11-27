@@ -25,6 +25,8 @@ import {
   headerStatus,
   handleReset,
   helpOpen,
+  mapInfo,
+  mapNav,
   markers,
   marks,
   moveSelection,
@@ -47,6 +49,7 @@ import {
   volumeInfos,
 } from "./store";
 import { FoldersTab } from "./tabs/FoldersTab";
+import { MapTab } from "./tabs/MapTab";
 import { LargeTab } from "./tabs/LargeTab";
 import { AppsTab } from "./tabs/AppsTab";
 import { CleanupTab } from "./tabs/CleanupTab";
@@ -134,7 +137,7 @@ function act(a: Action) {
       else void recycleFrom(tab());
       return;
     case "up":
-      folderNav.up?.();
+      (tab() === "map" ? mapNav : folderNav).up?.();
       return;
     default:
       return;
@@ -197,6 +200,8 @@ export default function App() {
     const f = folderInfo();
     // Carpetas: the folder shown is the whole grid, with no free space.
     if (tab() === "folders" && f) return { byCat: f.byCat, capacity: f.alloc, used: f.alloc, indexed: f.alloc, withFree: false, scanning: false };
+    const m = mapInfo();
+    if (tab() === "map" && m) return { byCat: m.byCat, capacity: m.alloc, used: m.alloc, indexed: m.alloc, withFree: false, scanning: false };
     const s = headerStatus();
     if (!s) return { byCat: [], capacity: 0, used: 0, indexed: 0, withFree: true, scanning: false };
     const scanning = s.phase !== "ready" && s.phase !== "error";
@@ -249,6 +254,9 @@ export default function App() {
             </Match>
             <Match when={tab() === "cleanup"}>
               <CleanupTab />
+            </Match>
+            <Match when={tab() === "map"}>
+              <MapTab />
             </Match>
           </Switch>
         </main>

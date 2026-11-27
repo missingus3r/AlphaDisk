@@ -1,5 +1,5 @@
 // Synthetic demo data for the README screenshots. Everything here is invented: no real files, folders or people.
-import type { AppRow, AppStatus, CatTotal, CleanupGroup, EntryRow, FolderPage, HeavyRow, ProjectRow, VolumeInfo, VolumeStatus } from "../model";
+import type { AppRow, AppStatus, CatTotal, CleanupGroup, EntryRow, FolderPage, HeavyRow, MapNode, MapPage, ProjectRow, VolumeInfo, VolumeStatus } from "../model";
 
 export const GB = 1024 ** 3;
 const g = (x: number) => Math.round(x * GB);
@@ -391,6 +391,22 @@ export function folderPage(id: number | null, filter: string): FolderPage {
   const kids = n.kids.map(rowOf).filter(test).sort((a, b) => b.alloc - a.alloc);
   return { id: n.id, epoch: 1, crumbs, totals: { alloc: n.alloc, size: Math.round(n.alloc * 0.97), files: n.files, byCat: n.byCat }, total: kids.length, rows: kids };
 }
+/** The Mapa of a folder: the whole demo tree under it (it is small), children from the largest. */
+export function mapPage(id: number | null): MapPage {
+  let n = id !== null ? byId.get(id) : undefined;
+  if (!n || !n.isDir || !n.kids.length) n = root;
+  const crumbs: { id: number; name: string }[] = [];
+  for (let c: Node | undefined = n; c; c = c.parent) crumbs.unshift({ id: c.id, name: c.name });
+  const nodes: MapNode[] = [];
+  const add = (x: Node, parent: number) => {
+    nodes.push({ id: x.id, parent, name: x.name, alloc: x.alloc, cat: dominant(x), isDir: x.isDir, rest: 0 });
+    const at = nodes.length - 1;
+    for (const k of [...x.kids].sort((a, b) => b.alloc - a.alloc)) add(k, at);
+  };
+  add(n, -1);
+  return { id: n.id, epoch: 1, crumbs, totals: { alloc: n.alloc, size: Math.round(n.alloc * 0.97), files: n.files, byCat: n.byCat }, path: pathOf(n), nodes };
+}
+
 /** The id of a folder by its path under C: (for `?folder=` in the demo). */
 export function folderIdByPath(path: string): number | undefined {
   let n: Node = root;

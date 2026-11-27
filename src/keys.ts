@@ -52,7 +52,8 @@ export function resolveKey(k: KeyInfo, focus: "search" | "list", tab: TabId): Ac
     case "Enter":
       return { type: "reveal" };
     case "Escape":
-      return { type: "clear" };
+      // The Mapa has no box to clear: Esc goes up a folder, like Backspace.
+      return focus === "list" && tab === "map" ? { type: "up" } : { type: "clear" };
   }
   if (focus === "search") return NONE;
 
@@ -71,7 +72,7 @@ export function resolveKey(k: KeyInfo, focus: "search" | "list", tab: TabId): Ac
       if (tab === "large") return { type: "group" };
       break;
     case "Backspace":
-      return tab === "folders" ? { type: "up" } : NONE;
+      return tab === "folders" || tab === "map" ? { type: "up" } : NONE;
   }
   const n = Number(k.key);
   if (k.key.length === 1 && n >= 1 && n <= TAB_IDS.length) return { type: "tab", tab: TAB_IDS[n - 1] };
@@ -91,23 +92,24 @@ export const SHORTCUTS: { keys: string[]; label: string }[] = [
   { keys: ["c"], label: k("Agrupar por tipo o por carpeta (en Grandes)") },
   { keys: [k("clic")], label: k("Ordenar Buscar por coincidencia, nombre, tamaño, fecha o carpeta (arriba de la lista)") },
   { keys: ["1", "…", String(TAB_IDS.length)], label: k("Cambiar de pestaña") },
-  { keys: [k("retroceso")], label: k("Subir a la carpeta de arriba (en Carpetas)") },
-  { keys: ["Esc"], label: k("Limpiar el cuadro de búsqueda") },
+  { keys: [k("retroceso")], label: k("Subir a la carpeta de arriba (en Carpetas y en el Mapa)") },
+  { keys: ["Esc"], label: k("Limpiar el cuadro de búsqueda (en el Mapa, subir)") },
   { keys: ["Ctrl", "F"], label: k("Ir al buscador (también Ctrl K)") },
   { keys: ["?"], label: k("Mostrar estos atajos") },
   { keys: ["a", "…", "z"], label: k("Desde la lista, cualquier letra empieza a buscar") },
 ];
 
-/** The bottom bar: the most used ones, short. `tabs`: the only tabs where the key does something. */
-const BAR_SHORTCUTS: { keys: string; label: string; tabs?: TabId[] }[] = [
-  { keys: "↑↓", label: k("mover") },
+/** The bottom bar: the most used ones, short. `tabs`: the only tabs where the key does something; `except`: where it does not. */
+const BAR_SHORTCUTS: { keys: string; label: string; tabs?: TabId[]; except?: TabId[] }[] = [
+  { keys: "↑↓", label: k("mover"), except: ["map"] },
   { keys: "↵", label: k("mostrar") },
   { keys: k("espacio"), label: k("marcar"), tabs: ["search", "large", "folders", "cleanup"] },
-  { keys: k("supr"), label: k("papelera"), tabs: ["search", "large", "folders", "projects", "cleanup"] },
-  { keys: "/", label: k("filtrar") },
+  { keys: k("supr"), label: k("papelera"), tabs: ["search", "large", "folders", "projects", "cleanup", "map"] },
+  { keys: "/", label: k("filtrar"), except: ["map"] },
   { keys: "c", label: k("agrupar"), tabs: ["large"] },
+  { keys: k("retroceso"), label: k("subir"), tabs: ["map"] },
   { keys: "?", label: k("atajos") },
 ];
 
 /** The bottom bar of `tab`: only the keys that do something there. */
-export const barShortcuts = (tab: TabId) => BAR_SHORTCUTS.filter((s) => !s.tabs || s.tabs.includes(tab));
+export const barShortcuts = (tab: TabId) => BAR_SHORTCUTS.filter((s) => (!s.tabs || s.tabs.includes(tab)) && !s.except?.includes(tab));

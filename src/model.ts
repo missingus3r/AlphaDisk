@@ -132,9 +132,9 @@ export interface IndexChanged {
   reset?: boolean;
 }
 
-export type TabId = "search" | "large" | "folders" | "types" | "projects" | "cleanup" | "apps";
+export type TabId = "search" | "large" | "folders" | "types" | "projects" | "cleanup" | "apps" | "map";
 
-/** Tabs in title bar order (1–7). `label` goes in the title bar, `title` in the header. */
+/** Tabs in title bar order (keys 1–8). `label` goes in the title bar, `title` in the header. */
 export const TABS: { id: TabId; label: string; title: string }[] = [
   { id: "search", label: k("Buscar"), title: k("Buscar") },
   { id: "large", label: k("Grandes"), title: k("Archivos grandes") },
@@ -143,6 +143,7 @@ export const TABS: { id: TabId; label: string; title: string }[] = [
   { id: "projects", label: k("Proyectos"), title: k("Proyectos") },
   { id: "cleanup", label: k("Limpieza"), title: k("Limpieza") },
   { id: "apps", label: k("Apps"), title: k("Apps") },
+  { id: "map", label: k("Mapa"), title: k("Mapa") },
 ];
 
 export const TAB_IDS: TabId[] = TABS.map((t) => t.id);
@@ -162,6 +163,31 @@ export interface FolderPage {
   totals: { alloc: number; size: number; files: number; byCat: number[] };
   total: number;
   rows: EntryRow[];
+}
+
+/** A block of the Mapa. Node 0 is the folder shown (`parent` -1); a parent always comes before its children. */
+export interface MapNode {
+  /** `null` for a «resto» block: what was too small to draw, together. */
+  id: number | null;
+  parent: number;
+  name: string;
+  /** Folders: the whole subtree. */
+  alloc: number;
+  /** Category id (folders: the dominant one). */
+  cat: number;
+  isDir: boolean;
+  /** «Resto»: how many entries it stands for. */
+  rest: number;
+}
+
+/** Reply of `treemap`: the folder shown (like `FolderPage`), its full path and its blocks. */
+export interface MapPage {
+  id: number;
+  epoch: number;
+  crumbs: Crumb[];
+  totals: { alloc: number; size: number; files: number; byCat: number[] };
+  path: string;
+  nodes: MapNode[];
 }
 
 /** Reply of `recycle`: what happened to each path (as it was sent). `[path, reason]` pairs. */
