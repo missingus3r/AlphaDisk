@@ -22,8 +22,8 @@ pub fn page_of(idx: &Index, sorted: &[EntryId], filter: &Query, offset: usize, l
     if filter.is_empty() && !filter.has_excludes() {
         return (sorted.len() as u64, slice(sorted));
     }
-    let under = filter.resolve(idx);
-    let hits: Vec<EntryId> = sorted.par_iter().copied().map_init(String::new, |buf, id| filter.matches_with(idx, id, &under, buf).then_some(id)).flatten().collect();
+    let resolved = filter.resolve(idx);
+    let hits: Vec<EntryId> = sorted.par_iter().copied().map_init(String::new, |buf, id| filter.matches_with(idx, id, &resolved, buf).then_some(id)).flatten().collect();
     (hits.len() as u64, slice(&hits))
 }
 

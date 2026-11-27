@@ -27,7 +27,7 @@ pub fn search(idx: &Index, q: &Query, sort: SortKey, cancel: &(dyn Fn() -> bool 
     if q.is_empty() {
         return Some(Vec::new());
     }
-    let under = q.resolve(idx);
+    let resolved = q.resolve(idx);
     let n = idx.len();
     let blocks = n.div_ceil(BLOCK);
     let parts: Vec<Option<Vec<(u64, EntryId)>>> = (0..blocks)
@@ -40,7 +40,7 @@ pub fn search(idx: &Index, q: &Query, sort: SortKey, cancel: &(dyn Fn() -> bool 
             let mut out = Vec::new();
             let mut buf = String::new();
             for id in lo as u32..hi as u32 {
-                if q.matches_with(idx, id, &under, &mut buf) {
+                if q.matches_with(idx, id, &resolved, &mut buf) {
                     out.push((sort_key(idx, q, sort, id), id));
                 }
             }

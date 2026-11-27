@@ -29,15 +29,15 @@ pub fn keep_matching(idx: &Index, ids: &mut Vec<EntryId>, filter: &Query) {
     if filter.is_empty() && !filter.has_excludes() {
         return;
     }
-    let under = filter.resolve(idx);
+    let resolved = filter.resolve(idx);
     let mut no_cats = filter.clone();
     let cats = std::mem::take(&mut no_cats.cats);
     let mut buf = String::new();
     ids.retain(|&c| {
         if !idx.is_dir(c) {
-            return filter.matches_with(idx, c, &under, &mut buf);
+            return filter.matches_with(idx, c, &resolved, &mut buf);
         }
-        no_cats.matches_with(idx, c, &under, &mut buf) && (cats.is_empty() || cats.iter().any(|&k| idx.subtree(c).by_cat[k as usize] > 0))
+        no_cats.matches_with(idx, c, &resolved, &mut buf) && (cats.is_empty() || cats.iter().any(|&k| idx.subtree(c).by_cat[k as usize] > 0))
     });
 }
 

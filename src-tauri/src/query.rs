@@ -31,7 +31,7 @@ pub struct Query {
     pub(crate) phrases: Vec<String>,
     /// Wildcard patterns (`*`, `?`) matched against the whole name.
     pub(crate) globs: Vec<String>,
-    /// Terms containing `\`: substrings of the full path.
+    /// Terms containing `\`: substrings of the full lowercase path (matched walking up the parents, `PathTerm`).
     pub(crate) path_terms: Vec<String>,
     pub(crate) exts: Vec<String>,
     pub(crate) cats: Vec<Category>,
@@ -55,6 +55,24 @@ pub(crate) enum Under {
     Name(String),
     /// This folder is a strict ancestor (`None`: path not found, nothing matches).
     Dir(Option<EntryId>),
+}
+
+/// The parts of a query that depend on the index (`Query::resolve`), worked out once per search.
+pub(crate) struct Resolved {
+    pub(crate) under: Vec<Under>,
+    /// The root name, lowercase, split at '\' ("C:" → ["c:"]; walk roots have several parts).
+    root_parts: Vec<String>,
+    paths: Vec<PathTerm>,
+}
+
+/// A term with `\`, matched without building paths: the full lowercase path is the root's parts and then the
+/// lowercase names down to the entry, joined by '\', and no part holds a '\', so the term is in it exactly when
+/// some part ends with `segs[0]`, the next ones are `segs[1..m-1]` whole, and the one after starts with `segs[m-1]`.
+struct PathTerm {
+    /// The term split at '\' (m ≥ 2 segments, maybe empty).
+    segs: Vec<String>,
+    /// The lowercase root name contains the term: every entry matches.
+    in_root: bool,
 }
 
 const DAY: i64 = 86_400;
@@ -409,9 +427,66 @@ fn entry_size(idx: &Index, id: EntryId) -> u64 {
     }
 }
 
+/// Some entry on the way up from `id` (itself included, the root not) starts with the term's last segment and has
+/// the rest of the term right above it (`above_ends_term`). The same walk as `en:`: no path is built.
+fn path_term_matches(idx: &Index, id: EntryId, t: &PathTerm, root_parts: &[String]) -> bool {
+    if t.in_root {
+        return true;
+    }
+    let Some((last, rest)) = t.segs.split_last() else { return true };
+    let mut a = id;
+    for _ in 0..4096 {
+        if a == ROOT {
+            return false;
+        }
+        if idx.lower_starts_with(a, last) && above_ends_term(idx, a, rest, root_parts) {
+            return true;
+        }
+        a = idx.parent(a);
+    }
+    false
+}
+
+/// The parts of the path right above entry `a`, read upward (its ancestors' lowercase names, then the root's
+/// parts from the last), are `segs` from the last one back: whole, except the farthest (`segs[0]`), which only
+/// ends its part. False when the path has too few parts above `a`.
+fn above_ends_term(idx: &Index, a: EntryId, segs: &[String], root_parts: &[String]) -> bool {
+    // The entry last compared; ROOT once the root's parts are being read (`part` of them are left).
+    let mut cur = a;
+    let mut part = root_parts.len();
+    for (k, seg) in segs.iter().rev().enumerate() {
+        let farthest = k + 1 == segs.len();
+        if cur != ROOT {
+            cur = idx.parent(cur);
+        }
+        let ok = if cur != ROOT {
+            if farthest {
+                idx.lower_ends_with(cur, seg)
+            } else {
+                idx.lower_eq(cur, seg)
+            }
+        } else if part > 0 {
+            part -= 1;
+            let p = &root_parts[part];
+            if farthest {
+                p.ends_with(seg.as_str())
+            } else {
+                p == seg
+            }
+        } else {
+            false
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
 impl Query {
-    pub(crate) fn resolve(&self, idx: &Index) -> Vec<Under> {
-        self.under
+    pub(crate) fn resolve(&self, idx: &Index) -> Resolved {
+        let under = self
+            .under
             .iter()
             .map(|u| {
                 if u.contains(':') || u.starts_with('\\') {
@@ -420,7 +495,10 @@ impl Query {
                     Under::Name(u.clone())
                 }
             })
-            .collect()
+            .collect();
+        let root = idx.root_name().to_lowercase();
+        let paths = self.path_terms.iter().map(|t| PathTerm { segs: t.split('\\').map(String::from).collect(), in_root: root.contains(t.as_str()) }).collect();
+        Resolved { under, root_parts: root.split('\\').map(String::from).collect(), paths }
     }
 
     /// Full test of one entry. Resolves `en:` paths on every call: use `search` for bulk work.
@@ -428,9 +506,16 @@ impl Query {
         self.matches_with(idx, id, &self.resolve(idx), &mut String::new())
     }
 
+    /// The 0.1 matcher of path terms, which builds the entry's whole lowercase path: the oracle for the walk up.
+    #[cfg(test)]
+    fn path_terms_by_full_path(&self, idx: &Index, id: EntryId) -> bool {
+        let path = idx.path(id).to_lowercase();
+        self.path_terms.iter().all(|t| path.contains(t.as_str()))
+    }
+
     /// `_buf`: one scratch string per thread for a whole lowercase name. The name filters compare the stored
     /// bytes in place and never need one.
-    pub(crate) fn matches_with(&self, idx: &Index, id: EntryId, under: &[Under], _buf: &mut String) -> bool {
+    pub(crate) fn matches_with(&self, idx: &Index, id: EntryId, r: &Resolved, _buf: &mut String) -> bool {
         if id == ROOT || (id as usize) >= idx.len() || !idx.is_live(id) {
             return false;
         }
@@ -473,7 +558,7 @@ impl Query {
                 return false;
             }
         }
-        for u in under {
+        for u in &r.under {
             let ok = match u {
                 Under::Dir(None) => false,
                 Under::Dir(Some(d)) => *d != id && idx.is_ancestor(*d, id),
@@ -497,13 +582,7 @@ impl Query {
                 return false;
             }
         }
-        if !self.path_terms.is_empty() {
-            let path = idx.path(id).to_lowercase();
-            if self.path_terms.iter().any(|t| !path.contains(t.as_str())) {
-                return false;
-            }
-        }
-        true
+        r.paths.iter().all(|t| path_term_matches(idx, id, t, &r.root_parts))
     }
 
     /// Match quality against the name of the first positive term, phrase or glob:
@@ -526,7 +605,7 @@ impl Query {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::fake_index;
+    use crate::testutil::{fake_index, fake_index_at};
 
     /// 2026-11-25T15:00:00-03:00
     pub(crate) fn clock() -> Clock {
@@ -590,8 +669,7 @@ mod tests {
                 return false;
             }
         }
-        let path = idx.path(id).to_lowercase();
-        q.path_terms.iter().all(|t| path.contains(t.as_str()))
+        q.path_terms_by_full_path(idx, id)
     }
 
     fn oracle_rank(q: &Query, idx: &Index, id: EntryId) -> u8 {
@@ -648,6 +726,101 @@ mod tests {
             assert!(*n > 0, "{query:?} found nothing: the comparison would be empty");
         }
         assert!(found.iter().filter(|&&n| n > 0).count() >= queries.len() - 2, "{found:?}");
+    }
+
+    /// Every live entry but the root (which never matches) agrees with the full-path oracle on a query of path
+    /// terms only. Returns how many entries matched.
+    fn agrees_with_full_paths(idx: &Index, query: &str) -> usize {
+        let q = p(query);
+        assert!(!q.path_terms.is_empty() && q.terms.is_empty() && q.globs.is_empty(), "{query:?} must be path terms only");
+        let r = q.resolve(idx);
+        let mut buf = String::new();
+        assert!(!q.matches_with(idx, ROOT, &r, &mut buf), "{query:?} matched the root");
+        let mut n = 0;
+        for id in (1..idx.len() as EntryId).filter(|&id| idx.is_live(id)) {
+            let want = q.path_terms_by_full_path(idx, id);
+            assert_eq!(q.matches_with(idx, id, &r, &mut buf), want, "{query:?} on {:?} (root {:?})", idx.path(id), idx.root_name());
+            n += want as usize;
+        }
+        n
+    }
+
+    #[test]
+    fn path_terms_match_like_full_paths() {
+        let rels = [
+            "Users\\usuario\\Desktop\\proyecto\\Docs\\informe.txt",
+            "Users\\usuario\\Desktop\\Proy\\mis docs\\b",
+            "Users\\usuario\\Desktop\\docs.bak",
+            "Users\\usuario\\Documents\\Docs\\a\\b\\ab",
+            "Ñandú\\ÁRBOL\\a",
+            "İstanbul\\a\\b",
+            "İstanbul\\ab",
+            "ΟΔΟΣ\\a",
+            "a\\ab\\b",
+            "b\\a\\b\\ab",
+            "Docs\\proyecto",
+            "mis docs\\Desktop\\Proy\\a",
+        ];
+        // The first part of each path is the root (`fake_index_at` skips it).
+        let files: Vec<String> = rels.iter().map(|r| format!("C:\\{r}")).collect();
+        let files: Vec<(&str, u64, i64)> = files.iter().map(|f| (f.as_str(), 1, 0)).collect();
+        // A volume, and a root with several parts, as a test walk has.
+        let trees = [fake_index(&files), fake_index_at("C:\\Users\\usuario\\AppData\\Local\\Temp\\abc", &files)];
+        let terms = [
+            "docs\\", "\\docs", "\\docs\\", "desktop\\proy", "s\\p", "a\\\\b", "\\", "\\\\", "c:\\users", "c:\\",
+            "temp\\abc\\docs", "abc\\", "ñandú\\árbol", "i\u{307}stanbul\\a", "\\a\\b\\", "users\\usuario\\desktop",
+            // Lowercased by `parse` as a whole: the final sigma before '\' is 'ς', as in the name alone.
+            "ΟΔΟΣ\\a", "οδοσ\\a",
+            // Two path terms at once.
+            "desktop\\proy docs\\",
+        ];
+        let mut found = 0;
+        for term in terms {
+            let n: usize = trees.iter().map(|idx| agrees_with_full_paths(idx, term)).sum();
+            found += (n > 0) as usize;
+        }
+        assert!(found >= 8, "only {found} terms found something: the comparison would be empty");
+    }
+
+    #[test]
+    fn path_terms_random_trees_match_the_oracle() {
+        const NAMES: [&str; 7] = ["a", "b", "ab", "ba", "Ab", "á", "Á"];
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut rng = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut pick = |n: usize| (rng() % n as u64) as usize;
+        let roots = ["C:", "C:\\ba\\Ab"];
+        let mut trees = Vec::new();
+        for root in roots {
+            let mut idx = Index::new(root);
+            let mut dirs = vec![ROOT];
+            for _ in 0..2_000 {
+                let parent = dirs[pick(dirs.len())];
+                let dir = pick(5) < 2;
+                let id = idx.add(crate::index::NewEntry { parent, name: NAMES[pick(NAMES.len())], size: 1, alloc: 1, mtime: 0, flags: crate::index::Flags(if dir { crate::index::Flags::DIR } else { 0 }) });
+                if dir {
+                    dirs.push(id);
+                }
+            }
+            idx.finalize();
+            trees.push(idx);
+        }
+        let live: usize = trees.iter().map(|idx| (1..idx.len() as EntryId).filter(|&id| idx.is_live(id)).count()).sum();
+        let (mut hits, mut finding) = (0usize, 0usize);
+        for _ in 0..300 {
+            let segs: Vec<&str> = (0..2 + pick(3)).map(|_| if pick(4) == 0 { "" } else { NAMES[pick(NAMES.len())] }).collect();
+            let term = segs.join("\\");
+            let n: usize = trees.iter().map(|idx| agrees_with_full_paths(idx, &term)).sum();
+            hits += n;
+            finding += (n > 0) as usize;
+        }
+        // Neither side of the comparison is trivial: many terms find something, and most entries are left out.
+        assert!(finding >= 100, "{finding} of 300 terms found something");
+        assert!(hits > 300 * live / 50 && hits < 300 * live / 2, "{hits} matches of {}", 300 * live);
     }
 
     #[test]

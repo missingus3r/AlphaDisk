@@ -301,9 +301,9 @@ pub fn filter_projects<'a>(idx: &Index, projects: &'a [Project], filter: &Query)
     if filter.is_empty() && !filter.has_excludes() {
         return projects.iter().collect();
     }
-    let under = filter.resolve(idx);
+    let resolved = filter.resolve(idx);
     let mut buf = String::new();
-    projects.iter().filter(|p| filter.matches_with(idx, p.id, &under, &mut buf)).collect()
+    projects.iter().filter(|p| filter.matches_with(idx, p.id, &resolved, &mut buf)).collect()
 }
 
 #[cfg(test)]
