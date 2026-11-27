@@ -16,6 +16,8 @@ export const search = (q: string, sort: SortKey) => invoke<SearchPage>("search",
 export const page = (gen: number, offset: number, limit: number) => invoke<EntryRow[]>("page", { gen, offset, limit });
 /** «Grandes»: the files of a volume that match `filter` (the tab's box), largest first. */
 export const large = (letter: string, filter: string, offset: number, limit: number) => invoke<LargePage>("large", { letter, filter, offset, limit });
+/** Buscar with the box empty: the `limit` largest files of a volume (no full sort, cheap to ask again). */
+export const topFiles = (letter: string, limit: number) => invoke<EntryRow[]>("top_files", { letter, limit });
 /** «Tipos»: bytes and files per category and extension of a volume. */
 export const types = (letter: string) => invoke<CatTotal[]>("types", { letter });
 /**

@@ -8,7 +8,8 @@ Tauri 2 + Rust + SolidJS. Diseño: `docs/es/specs/2026-11-24-alphadisk-design.md
 **0.2.1 (27/11/2026):** Buscar abre con los discos en grande (`DiskCards.tsx`, lógica en `disks.ts`: «Todos» y cada
 disco local sin Drive; total, usados, libres y % libre en verde ≥ 25 %, amarillo ≥ 10 %, rojo debajo; el % se
 redondea para abajo para no contradecir el color; un disco solo no tiene «Todos») y, con el cuadro vacío, los 100
-archivos más grandes de los discos locales indexados (`large(letra, "", 0, 100)` por disco y `mergeTop`). Pestaña
+archivos más grandes de los discos locales indexados (comando `top_files` por disco, `large::top_files`: un montículo
+por hilo, sin ordenar los 4 M archivos en cada cambio, y `mergeTop`). Pestaña
 **Mapa** (la 8.ª, tipo WizTree plano): comando `treemap` (`tabs/treemap.rs`, ~4.000 bloques, lo chico va a un
 «resto» por carpeta) y `src/map/` (`squarify`, `layoutMap`, `hitTest`) dibujado en canvas por `tabs/MapTab.tsx`.
 Las pestañas ya no muestran números (los atajos 1–8 siguen). Sale por app-versions (ver «Actualizaciones entre PCs»).

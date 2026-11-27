@@ -65,7 +65,9 @@ export function MapTab() {
   const [page, setPage] = createSignal<MapPage | null>(null);
   const [settled, setSettled] = createSignal(false);
   const [size, setSize] = createSignal({ w: 0, h: 0 });
-  const [hover, setHover] = createSignal<number | null>(null);
+  /** Where the mouse is on the canvas: the block under it comes from the layout on screen now (`hover`), so a
+   * refresh that moves the blocks never leaves the outline or the line below on another block. */
+  const [mouse, setMouse] = createSignal<{ x: number; y: number } | null>(null);
   /** The file picked, by entry id (positions change with every refresh). */
   const [picked, setPicked] = createSignal<number | null>(null);
   let wrap!: HTMLDivElement;
@@ -87,7 +89,6 @@ export function MapTab() {
     if (!keep) {
       key = k;
       setSettled(false);
-      setHover(null);
       setPicked(null);
     }
     if (!l) {
@@ -195,6 +196,11 @@ export function MapTab() {
     const p = page();
     const s = size();
     return p && s.w > 0 && s.h > 0 ? layoutMap(p.nodes, { x: 0, y: 0, w: s.w, h: s.h }) : [];
+  });
+  /** The node under the mouse in the layout on screen. */
+  const hover = createMemo<number | null>(() => {
+    const m = mouse();
+    return m ? (hitTest(boxes(), m.x, m.y)?.node ?? null) : null;
   });
 
   /** Categories the legend picked (`tipo:` in the tab's text); empty: all of them. */
@@ -309,9 +315,10 @@ export function MapTab() {
     return hitTest(boxes(), e.clientX - r.left, e.clientY - r.top);
   };
   const onMove = (e: MouseEvent) => {
-    const b = at(e);
-    setHover(b ? b.node : null);
-    const n = b ? page()?.nodes[b.node] : undefined;
+    const r = canvas.getBoundingClientRect();
+    setMouse({ x: e.clientX - r.left, y: e.clientY - r.top });
+    const i = hover();
+    const n = i !== null ? page()?.nodes[i] : undefined;
     wrap.style.cursor = n && (n.isDir || n.id !== null) ? "pointer" : "default";
   };
   const onClick = (e: MouseEvent) => {
@@ -335,6 +342,7 @@ export function MapTab() {
     const i = hover() ?? (picked() !== null ? (p?.nodes.findIndex((n) => n.id === picked() && !n.isDir) ?? -1) : -1);
     if (!p || i === null || i < 0) return null;
     const n = p.nodes[i];
+    if (!n) return null;
     if (n.id === null) {
       return { path: pathOf(n.parent), size: formatSize(n.alloc), kind: n.rest === 1 ? t("1 elemento más chico") : t("{n} elementos más chicos", { n: formatCount(n.rest) }) };
     }
@@ -360,7 +368,7 @@ export function MapTab() {
 
   return (
     <div class="tab-body map-tab">
-      <div class="map-wrap" ref={wrap} tabIndex={0} onMouseMove={onMove} onMouseLeave={() => setHover(null)} onClick={onClick}>
+      <div class="map-wrap" ref={wrap} tabIndex={0} onMouseMove={onMove} onMouseLeave={() => setMouse(null)} onClick={onClick}>
         <canvas class="map-canvas" ref={canvas} style={{ width: `${size().w}px`, height: `${size().h}px` }} />
         <Show when={empty()}>
           <div class="empty map-empty">

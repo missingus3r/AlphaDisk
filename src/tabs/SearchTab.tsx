@@ -166,10 +166,7 @@ export function SearchTab() {
   async function loadTop(my: number, keep: boolean) {
     const pages = await Promise.all(
       localLetters().map((l) =>
-        api
-          .large(l, "", 0, TOP)
-          .then((p) => p.rows)
-          .catch(() => [] as EntryRow[]),
+        api.topFiles(l, TOP).catch(() => [] as EntryRow[]),
       ),
     );
     if (my !== seq) return;

@@ -15,6 +15,35 @@ pub fn sorted_files(idx: &Index) -> Vec<EntryId> {
     keyed.into_iter().map(|(_, id)| id).collect()
 }
 
+/// The `n` first ids of `sorted_files` (same files, same order) without sorting every file: each thread keeps only
+/// its `n` largest. Buscar asks for its top 100 every time the disk changes; sorting 4 M files each time would not do.
+pub fn top_files(idx: &Index, n: usize) -> Vec<EntryId> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+    if n == 0 {
+        return Vec::new();
+    }
+    // Largest first, then the smaller id: `Reverse` puts the worst kept entry on top of each min-heap.
+    type Key = (u64, Reverse<EntryId>);
+    let keep = |mut heap: BinaryHeap<Reverse<Key>>, k: Key| {
+        if heap.len() < n {
+            heap.push(Reverse(k));
+        } else if heap.peek().is_some_and(|w| k > w.0) {
+            heap.pop();
+            heap.push(Reverse(k));
+        }
+        heap
+    };
+    let heap = (1..idx.len() as u32)
+        .into_par_iter()
+        .filter(|&id| id != ROOT && idx.is_live(id) && !idx.is_dir(id) && !idx.flags(id).has(Flags::LINK_SECONDARY))
+        .fold(BinaryHeap::new, |h, id| keep(h, (idx.alloc(id), Reverse(id))))
+        .reduce(BinaryHeap::new, |a, b| b.into_iter().fold(a, |h, Reverse(k)| keep(h, k)));
+    let mut keys: Vec<Key> = heap.into_iter().map(|Reverse(k)| k).collect();
+    keys.sort_unstable_by(|a, b| b.cmp(a));
+    keys.into_iter().map(|(_, Reverse(id))| id).collect()
+}
+
 /// One page of `sorted` that matches `filter`: the number of matches and the ids `offset..offset+limit`.
 /// A query with nothing in it matches every file.
 pub fn page_of(idx: &Index, sorted: &[EntryId], filter: &Query, offset: usize, limit: usize) -> (u64, Vec<EntryId>) {
@@ -61,6 +90,23 @@ mod tests {
         let (total, ids) = large(&idx, &q(""), 1, 1);
         assert_eq!((total, names(&idx, &ids)), (3, vec!["mid.mp4".to_string()]));
         assert!(large(&idx, &q(""), 10, 5).1.is_empty());
+    }
+
+    #[test]
+    fn top_files_are_the_head_of_the_sorted_list() {
+        let mut files: Vec<(String, u64, i64)> = (0..500).map(|i| (format!("C:\\d{}\\f{i}.bin", i % 7), (i * 37 % 211) as u64, 0)).collect();
+        files.push(("C:\\gone.bin".into(), 9999, 0));
+        files.push(("C:\\link.bin".into(), 7000, 0));
+        let refs: Vec<(&str, u64, i64)> = files.iter().map(|(p, s, m)| (p.as_str(), *s, *m)).collect();
+        let mut idx = fake_index(&refs);
+        idx.remove(idx.find_path("C:\\gone.bin").unwrap());
+        let link = idx.find_path("C:\\link.bin").unwrap();
+        idx.set_link_secondary(link, true);
+        let sorted = sorted_files(&idx);
+        // Same files and the same order (ties by id), without sorting everything.
+        assert_eq!(top_files(&idx, 100), sorted[..100].to_vec());
+        assert_eq!(top_files(&idx, 10_000), sorted);
+        assert!(top_files(&idx, 0).is_empty());
     }
 
     #[test]

@@ -47,6 +47,8 @@ function handler(cmd: string, payload?: unknown): unknown {
       const rows = largeRows(String(a?.letter), filter);
       return { total: filter.trim() ? rows.length : LARGE_ALL_TOTAL, rows: rows.slice(Number(a?.offset ?? 0), Number(a?.offset ?? 0) + Number(a?.limit ?? 200)) };
     }
+    case "top_files":
+      return largeRows(String(a?.letter), "").slice(0, Number(a?.limit ?? 100));
     case "types":
       return typesOf();
     case "folder":

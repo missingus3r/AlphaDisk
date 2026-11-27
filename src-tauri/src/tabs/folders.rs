@@ -46,12 +46,13 @@ pub(crate) fn live_folder(idx: &Index, id: Option<EntryId>) -> EntryId {
     id.filter(|&i| (i as usize) < idx.len() && idx.is_live(i) && idx.is_dir(i)).unwrap_or(ROOT)
 }
 
-/// From the volume root down to `id`, each with its name (the root's is the volume's, `C:`).
+/// From the volume root down to `id`, each with its name. The root is named as its path (`C:`, `/home`, and `/` for
+/// the Unix root, whose own name is empty).
 pub(crate) fn crumbs(idx: &Index, id: EntryId) -> Vec<(EntryId, String)> {
     let mut crumbs = Vec::new();
     let mut cur = id;
     for _ in 0..4096 {
-        crumbs.push((cur, if cur == ROOT { idx.root_name().to_string() } else { idx.name(cur).to_string() }));
+        crumbs.push((cur, if cur == ROOT { idx.path(ROOT) } else { idx.name(cur).to_string() }));
         if cur == ROOT {
             break;
         }
@@ -111,6 +112,15 @@ mod tests {
         let v = folder(&idx, Some(b), &q(""));
         assert_eq!(names(&idx, &v.children), ["y.mp4", "deep"]);
         assert_eq!(v.totals.alloc, 540);
+    }
+
+    #[test]
+    fn the_unix_root_crumb_is_named_slash() {
+        // The root of `/` has an empty name: its crumb must still say where it is (and be clickable).
+        let idx = crate::testutil::fake_index_at("/", &[("/home/a.txt", 5, 0)]);
+        let home = idx.find_path("/home").unwrap();
+        let names: Vec<String> = crumbs(&idx, home).into_iter().map(|(_, n)| n).collect();
+        assert_eq!(names, ["/", "home"]);
     }
 
     #[test]

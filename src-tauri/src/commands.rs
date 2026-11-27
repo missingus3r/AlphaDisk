@@ -3,7 +3,7 @@ use crate::elevation::{self, Relaunch};
 use crate::engine::{system_clock, Engine, Sink};
 use crate::query::parse;
 use crate::index::EntryId;
-use crate::tabs::{apps, folders, treemap, CleanupRow, large::page_of, projects, types::CatTotal, FolderPage, HeavyRow, LargePage, MapPage, ProjectRow, Stamp, TabCache, FOLDER_ROWS, MAX_MAP_NODES};
+use crate::tabs::{apps, folders, large, treemap, CleanupRow, large::page_of, projects, types::CatTotal, FolderPage, HeavyRow, LargePage, MapPage, ProjectRow, Stamp, TabCache, FOLDER_ROWS, MAX_MAP_NODES};
 use crate::model::{AppStatus, EntryRow, SearchPage, SortKey, VolumeInfo, VolumeStatus};
 use crate::protected::{blocked_reason, ProtectedEnv};
 use crate::shell::{self, RecycleReport};
@@ -114,6 +114,17 @@ pub(crate) fn large_page(e: &Engine, cache: &TabCache, letter: &str, filter: &st
         LargePage { total, rows: rows(&ids) }
     })
     .unwrap_or(LargePage { total: 0, rows: Vec::new() })
+}
+
+/// Buscar with the box empty: the `limit` largest files of `letter` (at most 1.000), without sorting every file (see
+/// `large::top_files`). Empty when the volume is not indexed.
+#[tauri::command]
+pub async fn top_files(engine: State<'_, Arc<Engine>>, letter: String, limit: usize) -> Result<Vec<EntryRow>, String> {
+    blocking(&engine, move |e| top_rows(&e, &letter, limit)).await
+}
+
+pub(crate) fn top_rows(e: &Engine, letter: &str, limit: usize) -> Vec<EntryRow> {
+    e.with_index_rows(letter, |idx, _, rows| rows(&large::top_files(idx, limit.min(1000)))).unwrap_or_default()
 }
 
 /// «Carpetas»: folder `id` of `letter` with its children that match `filter`, largest first. `id` counts only
@@ -424,6 +435,10 @@ mod tests {
         assert_eq!(page.rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["grande.bin", "chico.txt"]);
         assert!(page.rows.iter().all(|r| !r.deleted));
         assert_eq!(large_page(&e, &cache, "Z:", "", 0, 10).total, 0, "a volume that is not indexed");
+        // Buscar's top: the same rows as the first page of Grandes.
+        let top = top_rows(&e, "T:", 10);
+        assert_eq!(top.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["grande.bin", "chico.txt"]);
+        assert!(top_rows(&e, "Z:", 10).is_empty());
         e.shutdown();
     }
 }
