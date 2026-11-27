@@ -3,8 +3,8 @@
 //
 // Windows:
 // - Copies alphadisk.exe to %LOCALAPPDATA%\AlphaDisk\versiones\<version>\.
-// - Updates the desktop shortcut (creates it if missing) and the one pinned to the
-//   taskbar (if present). No scheduled task.
+// - Updates the desktop shortcut (creates it if missing) and the ones pinned to the
+//   taskbar (if any, whatever their name). No scheduled task.
 // Linux:
 // - Copies alphadisk to ~/.local/share/AlphaDisk/versiones/<version>/ (XDG_DATA_HOME), with its icon.
 // - Points the applications menu entry (~/.local/share/applications/alphadisk.desktop) there: the dock's
@@ -180,11 +180,19 @@ for (const f of ours.filter((f) => f !== main)) {
   console.log(`También actualizado: ${f}`);
 }
 
-// Pinned to the taskbar (if present): same name, pointed to the new version.
-const pinned = path.join(process.env.APPDATA ?? "", "Microsoft", "Internet Explorer", "Quick Launch", "User Pinned", "TaskBar", "AlphaDisk.lnk");
-if (fs.existsSync(pinned)) {
-  const was = point(pinned);
-  console.log(`Barra de tareas: AlphaDisk.lnk\n  antes: ${was}\n  ahora: ${exe}`);
+// Pinned to the taskbar (if present): every AlphaDisk shortcut there, whatever its name. Pinning the desktop
+// shortcut keeps its version in the name («AlphaDisk 0.2.1.lnk»), not only «AlphaDisk.lnk». Each one is pointed to
+// the new version but keeps its name: the taskbar finds its pins by file, and a renamed one could be lost.
+const taskbar = path.join(process.env.APPDATA ?? "", "Microsoft", "Internet Explorer", "Quick Launch", "User Pinned", "TaskBar");
+const pins = fs.existsSync(taskbar)
+  ? fs
+      .readdirSync(taskbar)
+      .filter((f) => /^AlphaDisk.*\.lnk$/i.test(f))
+      .filter((f) => /alphadisk\.exe$/i.test(targetOf(path.join(taskbar, f))))
+  : [];
+for (const f of pins) {
+  const was = point(path.join(taskbar, f));
+  console.log(`Barra de tareas: ${f}\n  antes: ${was}\n  ahora: ${exe}`);
 }
 
 done();
