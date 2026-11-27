@@ -15,6 +15,7 @@
   --fg-faint: #56565f;
   --ok: #3dd68c;
   --danger: #f31260;
+  --warn: #f5a524;
   --pad: 28px;
   --font: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   --font-display: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
@@ -139,6 +140,37 @@ kbd {
   letter-spacing: -0.025em;
   white-space: nowrap;
 }
+
+/* Buscar: every local disk in big, side by side with no boxes; the color of the free share says how tight it is. */
+.disks { display: flex; flex-wrap: wrap; column-gap: 44px; row-gap: 14px; margin: 4px 0 10px; }
+.disk {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 150px;
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: left;
+  cursor: default;
+}
+.disk.pickable { cursor: pointer; }
+.disk-name { display: flex; align-items: baseline; gap: 7px; color: var(--fg-dim); font-size: 12.5px; white-space: nowrap; }
+.disk-letter { font-weight: 600; color: var(--fg-2); }
+.disk.current .disk-letter { color: var(--fg); }
+.disk.pickable:hover .disk-letter, .disk.pickable:hover .disk-label { color: var(--fg); }
+.disk-total { font: 600 40px/1.08 var(--font-display); letter-spacing: -0.025em; white-space: nowrap; color: var(--fg); }
+.disk-bar { align-self: stretch; height: 3px; margin: 6px 0 7px; border-radius: 2px; background: #1e1e22; overflow: hidden; }
+.disk-fill { display: block; height: 100%; border-radius: 2px; }
+.disk-fill.ok { background: var(--ok); }
+.disk-fill.warn { background: var(--warn); }
+.disk-fill.low { background: var(--danger); }
+.disk-meta { color: var(--fg-dim); font-size: 12.5px; line-height: 1.45; white-space: nowrap; }
+.disk-free { display: flex; align-items: center; gap: 7px; margin-top: 4px; font-size: 15px; font-weight: 600; white-space: nowrap; }
+.disk-dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; flex: none; }
+.disk-free.ok { color: var(--ok); }
+.disk-free.warn { color: var(--warn); }
+.disk-free.low { color: var(--danger); }
 
 .status-line { display: flex; align-items: center; gap: 7px; color: var(--fg-dim); font-size: 12.5px; white-space: nowrap; }
 .status-files { color: var(--fg-faint); margin-left: 6px; }
@@ -494,6 +526,8 @@ kbd {
 @media (max-height: 640px) {
   .header { padding-top: 8px; }
   .total { font-size: 36px; }
+  .disk-total { font-size: 30px; }
+  .disks { margin-bottom: 6px; }
   .grid-wrap { margin-top: 14px; }
   .legend { margin-top: 10px; row-gap: 2px; }
   .tab-body { margin-top: 14px; }

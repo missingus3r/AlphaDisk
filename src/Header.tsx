@@ -1,5 +1,6 @@
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import * as api from "./api";
+import { DiskCards } from "./DiskCards";
 import { formatCount, formatSize } from "./format";
 import { t } from "./i18n";
 import { isWindows } from "./platform";
@@ -183,8 +184,8 @@ function Breadcrumbs(props: { crumbs: Crumb[] }) {
 }
 
 /**
- * Tab title, the big total of the header volume and its indexing status on the left; free space, the
- * volume selector and the top box (search in Buscar, filter elsewhere) on the right.
+ * Tab title, the big figures (in Buscar every local disk, elsewhere the total of the header volume) and the indexing
+ * status on the left; free space, the volume selector and the top box (search in Buscar, filter elsewhere) on the right.
  */
 export function Header() {
   const title = () => t(TABS.find((x) => x.id === tab())!.title);
@@ -203,8 +204,13 @@ export function Header() {
           <span>{title()}</span>
           <Show when={tab() === "folders" && folderInfo()}>{(f) => <Breadcrumbs crumbs={f().crumbs} />}</Show>
         </div>
+        <Show when={tab() === "search"}>
+          <DiskCards />
+        </Show>
         <div class="header-figures">
-          <div class="total">{formatSize(used())}</div>
+          <Show when={tab() !== "search"}>
+            <div class="total">{formatSize(used())}</div>
+          </Show>
           <Show when={headerStatus()}>{(s) => <StatusLine s={s()} />}</Show>
           {/* Linux has no fast mode: every volume is walked as the user, so there is nothing to ask for. */}
           <Show when={isWindows() && !elevated()}>
@@ -214,7 +220,8 @@ export function Header() {
       </div>
       <div class="header-side">
         <div class="header-volume">
-          <Show when={headerStatus()}>{(s) => <span class="free">{t("{size} libres", { size: formatSize(s().free) })}</span>}</Show>
+          {/* Buscar already shows it in big. */}
+          <Show when={tab() !== "search" && headerStatus()}>{(s) => <span class="free">{t("{size} libres", { size: formatSize(s().free) })}</span>}</Show>
           <VolumeMenu />
         </div>
         <label class="searchbox">

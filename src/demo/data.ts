@@ -209,7 +209,7 @@ const TOTAL_FILES = typeFiles.reduce((a, b) => a + b, 0);
 
 export const VOLUMES: VolumeInfo[] = [
   { letter: "C:", label: "Windows", fs: "NTFS", capacity: CAPACITY, free: FREE, cloud: false, selected: true },
-  { letter: "D:", label: "Datos", fs: "NTFS", capacity: 2_000_398_934_016, free: 1_204_000_000_000, cloud: false, selected: false },
+  { letter: "D:", label: "Datos", fs: "NTFS", capacity: 2_000_398_934_016, free: 162_000_000_000, cloud: false, selected: false },
   { letter: "G:", label: "Google Drive", fs: "NTFS", capacity: g(15), free: g(4.2), cloud: true, selected: true },
 ];
 
