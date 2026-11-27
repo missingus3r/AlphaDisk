@@ -5,6 +5,15 @@ Tauri 2 + Rust + SolidJS. Diseño: `docs/es/specs/2026-11-24-alphadisk-design.md
 
 ## Estado
 
+**0.2.1 (27/11/2026):** Buscar abre con los discos en grande (`DiskCards.tsx`, lógica en `disks.ts`: «Todos» y cada
+disco local sin Drive; total, usados, libres y % libre en verde ≥ 25 %, amarillo ≥ 10 %, rojo debajo; el % se
+redondea para abajo para no contradecir el color; un disco solo no tiene «Todos») y, con el cuadro vacío, los 100
+archivos más grandes de los discos locales indexados (`large(letra, "", 0, 100)` por disco y `mergeTop`). Pestaña
+**Mapa** (la 8.ª, tipo WizTree plano): comando `treemap` (`tabs/treemap.rs`, ~4.000 bloques, lo chico va a un
+«resto» por carpeta) y `src/map/` (`squarify`, `layoutMap`, `hitTest`) dibujado en canvas por `tabs/MapTab.tsx`.
+Las pestañas ya no muestran números (los atajos 1–8 siguen). Sale por app-versions (ver «Actualizaciones entre PCs»).
+Diseño `docs/es/specs/2026-11-26-alphadisk-0.2.1-design.md`, plan `…-0.2.1-plan.md`.
+
 **0.2.0 (26/11/2026):** el índice ocupa 68,9 B por entrada en C: (312 MB, antes 495 MB) y las búsquedas son iguales
 o más rápidas que en la 0.1. Hay compactación en sesiones largas, tamaños reales en modo lento, reintento de las
 unidades que faltan y términos con `\` rápidos. Detalle en «Hecho en la 0.2»; la historia de la 0.1 sigue abajo.
@@ -186,14 +195,33 @@ interfaz (`#[cfg_attr(not(windows), path = "…_linux.rs")]` en `lib.rs`, `index
 
 - `build-release.bat` (CRLF; `.gitattributes` fuerza `*.bat eol=crlf`) o `node scripts/release.mjs [--patch|--minor|--major|--misma]`:
   sube la versión en `package.json`, `tauri.conf.json`, `Cargo.toml` y `Cargo.lock` (paquete `alphadisk`), hace el
-  commit «Versión X» y el tag `vX` (locales, nunca push), compila con `npx tauri build --no-bundle` (en
+  commit «Versión X» y el tag `vX`, compila con `npx tauri build --no-bundle` (en
   `src-tauri\target\prueba` si `target\release\alphadisk.exe` está abierto) y llama a `scripts/install.mjs`.
-  Si falla la compilación o la instalación, deshace el commit y el tag.
+  Si falla la compilación o la instalación, deshace el commit y el tag. **Desde la 0.2.1 sacar versión = publicar**:
+  antes de tocar nada pregunta a app-versions si se puede (`publish.mjs --preflight`: en main, al día con GitHub, tag
+  libre; sin app-versions configurado no saca versión) y después de instalar sube `main` y el tag **por nombre**
+  (`--no-follow-tags`) y escribe la ficha. Si solo falla publicar, la versión queda instalada y se imprime el
+  comando para reintentar. `--misma` no publica.
 - `scripts/install.mjs [--desde <carpeta>]` copia `alphadisk.exe` a `%LOCALAPPDATA%\AlphaDisk\versiones\<v>`
   (si esa versión está abierta, a una carpeta al lado con sello de hora), apunta y renombra el acceso directo del
   escritorio a «AlphaDisk <v>» y actualiza el anclado de la barra si existe. No borra versiones viejas. **No crea
   tarea programada** (se sacó del diseño).
 - Los cambios sin commitear quedan afuera del commit de la versión pero se compilan en el exe; el script avisa.
+
+## Actualizaciones entre PCs (app-versions, desde 0.2.1)
+
+- Repo `github.com/missingus3r/app-versions` (clon en cada PC, `node bin/setup.mjs` una vez). `scripts/app-versions.mjs`
+  es el mismo archivo que en AlphaTerm con `APP_ID = "alphadisk"`; `install.mjs` registra dónde está el código.
+- Al abrir (5 s después, una vez por proceso, nunca en `tauri dev` salvo con `APP_VERSIONS_HOME`) `updates::start` corre
+  `node <app-versions>/bin/check.mjs alphadisk --current <v>`. Si hay versión nueva y el código está limpio, el script
+  lleva el clon al tag exacto y corre `release.mjs --misma`. La app solo lee `status/alphadisk.json`
+  (`update_status`, `update_retry`, `update_open_log`) y lo muestra en `widgets/UpdateNotice.tsx`, flotando sobre la
+  barra de abajo.
+- **Elevada en Windows** el chequeo se lanza por el escritorio, oculto y sin admin (`shell::run_hidden_unelevated`,
+  el mismo camino que abrir archivos; la línea de comandos la arma `updates::command_line`): compilar como admin
+  dejaría `target` de Administradores. Sin admin, `node` directo con `CREATE_NO_WINDOW`.
+- Solo se actualizan solas las versiones que ya traen el chequeo (≥ 0.2.1): la otra PC necesita un pull y un
+  `release.mjs --misma` a mano una vez.
 
 ## Repo público
 

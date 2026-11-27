@@ -25,6 +25,7 @@ function handler(cmd: string, payload?: unknown): unknown {
       return VOLUMES;
     case "status":
       return statusOf(indexing);
+    case "update_status":
     case "set_volumes":
     case "set_marked":
     case "open_path":

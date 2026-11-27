@@ -6,7 +6,7 @@
 
 <p align="center">
   Instant file search and disk usage for Windows and Linux, in one window.<br>
-  Tauri 2 · Rust · SolidJS — version 0.2.0
+  Tauri 2 · Rust · SolidJS — version 0.2.1
 </p>
 
 <p align="center"><b>English</b> · <a href="README.es.md">Español</a></p>
@@ -14,19 +14,20 @@
 <p align="center"><b>The interface is in Spanish for now.</b> English and Portuguese are wired into the code but not translated yet.<br>
 <sub>The screenshots use demo data (<code>node scripts/screenshots.mjs</code>), not a real disk.</sub></p>
 
-![AlphaDisk: the disk as a grid of colored squares by file type, a search for large videos and its results](docs/screenshots/main.png)
+![AlphaDisk on opening: every disk in big with what is used and free, the grid of colored squares by file type, and the 100 largest files](docs/screenshots/home.png)
 
 ## What it does
 
 AlphaDisk finds any file on your disk as you type, and shows what is filling it. It is the two tools you usually keep open separately, a file finder and a disk usage viewer, sharing one index that stays live while you work.
 
+- **Every disk at a glance.** Buscar opens with each local disk in big, plus all of them together: total, used, free and the share that is free, green from 25 %, amber from 10 %, red below. Below it, the 100 largest files of all the disks, ready to show or send to the Recycle Bin.
 - **Search as you type** over every file and folder on the disk. Results arrive in milliseconds and can be sorted by match, name, size, date or folder. The search box understands a small language in Spanish:
   - `tipo:video` (or `imagenes`, `documentos`, `desarrollo`, `modelos`, `apps`, `comprimidos`…) and `ext:pdf`;
   - `tamaño:>1gb` or `tamaño:1gb..5gb`, and `fecha:hoy`, `semana`, `mes` or `año`;
   - `en:Desktop` or `en:"C:\Program Files"`, plus `carpetas` / `archivos`;
   - `-word` to leave things out.
 - **The grid**: each square is a slice of the disk, colored by file type. It animates while the first index runs. A click on a color (or on the legend) filters by that type.
-- **Seven tabs**, each switched with keys 1 to 7:
+- **Eight tabs**, each switched with keys 1 to 8:
   - **Buscar**: search.
   - **Grandes**: the largest files.
   - **Carpetas**: folder sizes, drilling down.
@@ -34,12 +35,15 @@ AlphaDisk finds any file on your disk as you type, and shows what is filling it.
   - **Proyectos**: code projects with their dependencies and builds (`node_modules`, `target`, `.venv`, `.next`…) and the command that regenerates each one.
   - **Limpieza**: temporary files, browser and tool caches, crash dumps, old downloads and unused dependencies. Nothing comes pre-selected.
   - **Apps**: installed programs with the real size of their folder. «Desinstalar» opens Windows Settings.
+  - **Mapa**: the disk as nested blocks, each as big as what it takes, in the colors of the grid (like WizTree, flat). A click goes into a folder, <kbd>Backspace</kbd> or <kbd>Esc</kbd> go up, and a file can be shown or sent to the Recycle Bin.
 - **Safe by design.** Deleting only sends to the Recycle Bin, never permanently. System areas (Windows, Program Files, the user profile's own folders) never go to the Recycle Bin. Opening and showing files never runs as administrator, even when AlphaDisk does.
 - **Cloud drives** (Google Drive and similar) can be searched, with a «Drive» tag, and are never counted as disk space.
 - **Keyboard first.** <kbd>Enter</kbd> shows the file in Explorer, <kbd>Ctrl</kbd>+<kbd>Enter</kbd> opens it and <kbd>Space</kbd> marks it. <kbd>Del</kbd> sends the marked files to the Recycle Bin. <kbd>/</kbd> filters the tab's list, <kbd>c</kbd> groups (in Grandes), and <kbd>?</kbd> lists every shortcut.
 
-| Largest files | Folders |
+| Search | Map |
 | :---: | :---: |
+| <img src="docs/screenshots/main.png" width="420" alt="Buscar: a search for large videos and its results"> | <img src="docs/screenshots/map.png" width="420" alt="Mapa: the disk as nested blocks by size"> |
+| **Largest files** | **Folders** |
 | <img src="docs/screenshots/large.png" width="420" alt="Grandes: the largest files of the disk"> | <img src="docs/screenshots/folders.png" width="420" alt="Carpetas: folder sizes"> |
 | **Types** | **Projects** |
 | <img src="docs/screenshots/types.png" width="420" alt="Tipos: space by category and extension"> | <img src="docs/screenshots/projects.png" width="420" alt="Proyectos: code projects and their dependencies"> |
@@ -103,7 +107,7 @@ npx tauri build --no-bundle    # builds src-tauri\target\release\alphadisk.exe
 
 Requirements on Linux: Node 22, stable Rust (rustup) and the [Tauri system packages](https://tauri.app/start/prerequisites/#linux) (`libwebkit2gtk-4.1-dev`, `build-essential`, `libssl-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`). The same `npm install` and `npx tauri dev` / `npx tauri build --no-bundle` work; the binary is `src-tauri/target/release/alphadisk`.
 
-To cut a release, double-click `build-release.bat` (or run `node scripts/release.mjs --patch`). It bumps the version, commits and tags it, builds, and installs to `%LOCALAPPDATA%\AlphaDisk\versiones\<version>` with a desktop shortcut.
+To cut a release, double-click `build-release.bat` (or run `node scripts/release.mjs --patch`). It bumps the version, commits and tags it, builds, and installs to `%LOCALAPPDATA%\AlphaDisk\versiones\<version>` with a desktop shortcut. Then it publishes the version in [app-versions](https://github.com/missingus3r/app-versions), so the author's other computer updates itself the next time AlphaDisk opens there (it needs app-versions set up; see its README).
 
 On Linux, `./build-release.sh` does the same: it installs to `~/.local/share/AlphaDisk/versiones/<version>` with an entry in the applications menu and an "AlphaDisk <version>" launcher on the desktop.
 
@@ -118,6 +122,7 @@ Tests: `npx vitest run` and `npx tsc --noEmit`, plus `cargo test` inside `src-ta
 - [`CLAUDE.md`](CLAUDE.md): status, how to test, and known gotchas.
 - [`docs/es/specs/2026-11-24-alphadisk-design.md`](docs/es/specs/2026-11-24-alphadisk-design.md): the design.
 - [`docs/es/specs/2026-11-25-alphadisk-plan.md`](docs/es/specs/2026-11-25-alphadisk-plan.md): the implementation plan.
+- [`docs/es/specs/2026-11-26-alphadisk-0.2.1-design.md`](docs/es/specs/2026-11-26-alphadisk-0.2.1-design.md): disks in big, the top 100 and the Mapa.
 - [`docs/es/Verification.md`](docs/es/Verification.md): measurements against the design's targets.
 
 ## License
