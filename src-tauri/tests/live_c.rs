@@ -30,6 +30,11 @@ const MB: f64 = 1024.0 * 1024.0;
 const MIB: u64 = 1 << 20;
 
 const LIVE_QUERIES: [&str; 5] = ["e", "foto", "ext:mp4 tamaño:>100mb", "Microsoft", "system32\\drivers"];
+/// The p95 of each of `LIVE_QUERIES` on this C: with the 0.1.3 index (`docs/es/Verification.md`, «Línea de base de
+/// la 0.2»): 0.2 may be at most 10 % slower.
+const BASELINE_P95_MS: [f64; 5] = [321.3, 11.5, 3.3, 25.8, 227.3];
+/// The 0.2 goal for the index, in bytes per entry.
+const MAX_B_PER_ENTRY: f64 = 70.0;
 
 fn need_admin() {
     assert!(
@@ -953,9 +958,12 @@ fn live_c_index_bytes_and_search_p95() {
     need_admin();
     let idx = scan_c().idx;
     let heap = idx.heap_bytes();
-    println!("{} entries, index {:.1} MB, {:.1} B per entry", idx.len(), heap as f64 / MB, heap as f64 / idx.len() as f64);
+    let per_entry = heap as f64 / idx.len() as f64;
+    println!("{} entries, index {:.1} MB, {per_entry:.1} B per entry (goal {MAX_B_PER_ENTRY})", idx.len(), heap as f64 / MB);
     let clock = Clock { now: 1_795_629_600, utc_offset_secs: -10_800 };
-    for query in LIVE_QUERIES {
+    // Every query is measured and printed before any goal is checked, so one miss does not hide the rest.
+    let mut slow = Vec::new();
+    for (query, base) in LIVE_QUERIES.iter().zip(BASELINE_P95_MS) {
         let q = parse(query, &clock);
         let mut hits = search::search(&idx, &q, SortKey::Match, &|| false).expect("warm-up run").len();
         let mut times: Vec<f64> = Vec::new();
@@ -965,7 +973,18 @@ fn live_c_index_bytes_and_search_p95() {
             times.push(t.elapsed().as_secs_f64() * 1000.0);
         }
         times.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        println!("{query:>24}: {hits} hits, min {:.1} ms, median {:.1} ms, p95 {:.1} ms (goal 50 ms)", times[0], times[10], times[18]);
+        let p95 = times[18];
+        println!(
+            "{query:>24}: {hits} hits, min {:.1} ms, median {:.1} ms, p95 {p95:.1} ms ({:.2}x the 0.1 baseline {base} ms; goal 50 ms)",
+            times[0],
+            times[10],
+            p95 / base
+        );
         assert!(hits > 0, "{query}");
+        if p95 > 1.10 * base {
+            slow.push(format!("{query}: p95 {p95:.1} ms > 1.10 x {base} ms"));
+        }
     }
+    assert!(per_entry <= MAX_B_PER_ENTRY, "index {per_entry:.1} B per entry (goal {MAX_B_PER_ENTRY})");
+    assert!(slow.is_empty(), "slower than 0.1: {slow:?}");
 }
