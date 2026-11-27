@@ -5,6 +5,10 @@ Tauri 2 + Rust + SolidJS. Diseño: `docs/es/specs/2026-11-24-alphadisk-design.md
 
 ## Estado
 
+**0.2.0 (26/11/2026):** el índice ocupa 68,9 B por entrada en C: (312 MB, antes 495 MB) y las búsquedas son iguales
+o más rápidas que en la 0.1. Hay compactación en sesiones largas, tamaños reales en modo lento, reintento de las
+unidades que faltan y términos con `\` rápidos. Detalle en «Hecho en la 0.2»; la historia de la 0.1 sigue abajo.
+
 Tareas 1 a 7 hechas: esqueleto, índice en memoria, recorrido de carpetas (modo lento), búsqueda, motor de
 volúmenes, la interfaz base con la pestaña Buscar (las otras pestañas muestran «Próximamente») y el parser
 NTFS puro (`src-tauri/src/index/mft/`: sector de arranque, runlists y registros FILE).
@@ -141,6 +145,16 @@ Las pestañas con lista de archivos registran `currentRow[tab]` (la fila selecci
 
 ## Gotchas
 
+- **`cat` guarda dos cosas:** la categoría (bits 0–3) y el estado del nombre (bits 4–5). Se escribe siempre con
+  `set_cat` y se lee con `category()`.
+- **`subtree()` devuelve la vista por valor:** en bucles calientes usar `subtree_alloc` / `subtree_size`.
+- **Minúsculas sin asignar memoria:** en bucles se usa `lower_eq`, `lower_starts_with`, `lower_ends_with`,
+  `cmp_lower`, `lower_key8` o `fold::contains`. `name_lower` devuelve `Cow` y asigna para los nombres FOLD.
+- **`alloc` va en unidades:** `Index::new` tiene unidad 1 (los tests); los índices reales usan `with_unit`. Un total
+  de carpeta por categoría se satura en `u32::MAX` unidades, lo que un volumen real nunca alcanza.
+- **Tests del motor:** `idle_ms` (compactación), `before_swap` (un cambio en plena compactación), `retry_missing` y
+  `lose_for_test` (unidades que se van y vuelven).
+
 - En el build de desarrollo (sin optimizar) una búsqueda amplia («a», 2,5 M de resultados) tarda ~1,8 s; las
   metas de velocidad son del build release.
 - C: cambia todo el tiempo: `index-changed` llega cada 500 ms. Buscar refresca como mucho cada 1,5 s y de a
@@ -252,33 +266,41 @@ Las pestañas con lista de archivos registran `currentRow[tab]` (la fila selecci
 - R13–R15 (ola de arreglos): I1–I6 + M1, M2, M6–M11, M15, M19 y estas notas, y también M3 y M14; el
   rediseño de la memoria del índice y la CSP (M17) no entran en la 0.1.x.
 
-## Para la 0.2
+## Hecho en la 0.2
 
-- Memoria del índice (de la revisión final; mecánico, ~1–2 días, sube `snapshot::VERSION`):
-  - A. `mtime` → `u32` (segundos unix, antes de 1970 = 0) y `alloc` → `u32` en clústeres del volumen: −8 B/entrada.
-  - B. Sin `low_off`/`low_len`: la copia en minúsculas justo después del original, marcada con el bit libre
-    `0x80`; los nombres no ASCII cuyo largo cambia guardan el largo en un mapa aparte: −6 B/entrada.
-  - C. `csr_start` por ordinal de carpeta (`folders + 1`), no por entrada: −~3,3 B/entrada.
-  - D. `DirTotals.by_cat` → `[u32;10]` en clústeres y `files` → `u32`: −~7 B/entrada (44 B por carpeta).
-  - A–D: ~81 B/entrada (~385 MB en C: de 4,77 M; ~120 MB a 1,5 M, la meta del diseño a su escala).
-  - E. Sin copia en minúsculas para nombres ASCII (comparar sin mayúsculas en el bucle, buffer por hilo): −10–13 B.
-  - F. `dir_ord` → rank/select sobre el bit `DIR`: −4 B. A–F: ~64–66 B/entrada.
-  - Más allá: índice guardado mapeado en memoria (solo lectura, no cuenta contra el límite sin pagefile) + delta en RAM.
-- M4: las bajas y los bytes de nombres renombrados no se recuperan mientras la app corre: si las bajas pasan
-  ~25 % de `len()`, reconstruir (escribir y leer en memoria) como un cambio de epoch con la ventana quieta.
-- M5: en modo lento el tamaño asignado ignora archivos dispersos, comprimidos o marcadores de OneDrive
-  (`SPARSE | COMPRESSED | RECALL_ON_DATA_ACCESS | OFFLINE`): usar `GetCompressedFileSizeW` para esos.
-- M12: una unidad en la nube que falta al abrir queda en error hasta reiniciar: volver a mirar cada tanto.
-- M13: los términos con `\` arman y pasan a minúsculas la ruta entera de cada candidato: comparar por segmentos
-  subiendo por los padres, o filtrar antes por el último segmento.
+Diseño `docs/es/specs/2026-11-26-alphadisk-0.2-design.md`, plan `…-0.2-plan.md`. En C: real (26/11/2026), el índice
+pasó de 109 B a **68,9 B por entrada (312 MB)**, y las búsquedas quedaron iguales o más rápidas (`e` 321 → 162 ms,
+`system32\drivers` 227 → 47 ms). Los números están en `docs/es/Verification.md`.
+
+- A: `mtime` u32 (fuera de 1970–2106 se satura) y `alloc` u32 en unidades del volumen (`Index::with_unit`; el
+  clúster, o 4 KiB en la nube con `volumes::alloc_unit`). `snapshot::VERSION` = 2: el índice de la 0.1 se descarta.
+- C: `csr_start` por ordinal de carpeta.
+- D: `Totals` empaquetado de 52 B (sin `alloc`: es la suma de `by_cat`), con `DirTotals` como vista en bytes.
+- B + E: estado del nombre en los bits altos de `cat` (SAME, FOLD, COPY, COPY_LEN). Solo los nombres no ASCII que
+  cambian guardan copia. La búsqueda compara sin pasar a minúsculas (`index/fold.rs`, SSE2).
+- F: `DirRank`, el rango sobre un vector de bits, reemplaza `dir_ord`.
+- G: `size` u32 con `big` para los archivos de 4 GiB o más.
+- La búsqueda lee directo los totales de carpeta (`subtree_alloc`, `subtree_size`) y desempata por `lower_key8`.
+- M4: compactación con la ventana 2 minutos sin foco y nada marcado (`compact_if_idle`, `Index::compacted`).
+- M5: `GetCompressedFileSizeW` en modo lento para archivos dispersos, comprimidos y de la nube (nunca los
+  `RECALL_ON_OPEN`).
+- M12: una unidad elegida que falta se vuelve a mirar cada 60 s (`retry_missing`).
+- M13: términos con `\` sin armar rutas (`Resolved`); el código de la 0.1 queda como oráculo de los tests.
+- M18: test de memoria realista (`realistic_index`, tope 70 B) y test vivo con las metas
+  (`live_c_index_bytes_and_search_p95`).
+
+## Para después
+
+- Índice guardado mapeado en memoria (solo lectura) más un delta en RAM, si hiciera falta bajar más.
 - M17: CSP en `tauri.conf.json` (`default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:`),
   probando que no rompa el IPC de Tauri.
-- M18: el test sintético de memoria es optimista (1 carpeta cada 10 archivos, nombres en minúsculas, sin mapa de
-  registros): hacerlo realista (mayúsculas, 1 carpeta cada 6, mapa de registros).
-- Vigilante de rutas (de la última revisión): la cola de cambios no tiene tope durante un recorrido largo (pasada a
-  `Lost` tras N rutas) y no hay espera creciente si pierde cambios una y otra vez (re-recorre cada 60 s); las
-  escrituras en vivo de G: corren con prioridad de fondo (inversión de prioridad con las búsquedas de C:); y tras
-  perder el vigilante el encabezado dice «Indexado, sin cambios en vivo» aunque los cambios se sigan aplicando.
+- Vigilante de rutas (de la revisión de la 0.1):
+  - la cola de cambios no tiene tope durante un recorrido largo;
+  - no hay espera creciente si se pierden cambios una y otra vez;
+  - las escrituras en vivo de G: corren con prioridad de fondo;
+  - tras perder el vigilante, el encabezado dice «Indexado, sin cambios en vivo» aunque los cambios se apliquen.
+- `remove` deja en `big` la línea de un archivo muerto (pocos bytes; el índice guardado no la lleva).
+- La búsqueda «e» (3 M de resultados) sigue por encima de los 50 ms del diseño original (162 ms).
 
 ## Global Constraints
 

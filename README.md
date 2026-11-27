@@ -6,7 +6,7 @@
 
 <p align="center">
   Instant file search and disk usage for Windows, in one window.<br>
-  Tauri 2 · Rust · SolidJS — version 0.1.2
+  Tauri 2 · Rust · SolidJS — version 0.2.0
 </p>
 
 <p align="center"><b>English</b> · <a href="README.es.md">Español</a></p>
@@ -52,16 +52,16 @@ AlphaDisk finds any file on your disk as you type, and shows what is filling it.
 - **Without administrator** (if you say no), it falls back to a parallel folder walk, which takes longer the first time, and follows changes by watching folders.
 - **The index lives in memory**: one compact table per disk. It is also saved to disk, so the next start shows your data in under a second and catches up with whatever changed meanwhile.
 
-Measured on the development machine (a 1 TB C: drive with 3.8 million files, as administrator):
+Measured on the development machine (a 1 TB C: drive with 3.7 million files, as administrator):
 
 | | Result |
 | --- | --- |
-| Full index of C: | 7.1 s |
-| Data on screen when reopening | 0.87 s |
-| Search (95th percentile), on a synthetic index of 1.5 million entries | 26 ms |
+| Full index of C: | 6.6 s |
+| Data on screen when reopening | 0.60 s |
+| Search (95th percentile) | 3–27 ms for usual queries; 162 ms for «e», which matches 3.2 million files |
 | A file change shows up | about 0.2 s |
 
-Memory is the open issue. On disks with millions of files, the index takes about 110 bytes per entry (around 510 MB for 4.8 million entries). Shrinking it is the goal of version 0.2. Details: [`docs/es/Verification.md`](docs/es/Verification.md).
+The index takes about 69 bytes per entry: 312 MB for the 4.75 million entries of that C: (it was 495 MB in version 0.1). Details: [`docs/es/Verification.md`](docs/es/Verification.md).
 
 ## Libraries
 

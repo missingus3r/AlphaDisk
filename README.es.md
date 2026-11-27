@@ -6,7 +6,7 @@
 
 <p align="center">
   Búsqueda de archivos instantánea y uso de disco para Windows, en una sola ventana.<br>
-  Tauri 2 · Rust · SolidJS — versión 0.1.2
+  Tauri 2 · Rust · SolidJS — versión 0.2.0
 </p>
 
 <p align="center"><a href="README.md">English</a> · <b>Español</b></p>
@@ -52,16 +52,16 @@ AlphaDisk encuentra cualquier archivo del disco mientras escribís, y muestra qu
 - **Sin administrador** (si decís que no), recorre las carpetas en paralelo, lo que tarda más la primera vez, y sigue los cambios vigilando las carpetas.
 - **El índice vive en memoria**: una tabla compacta por disco. También se guarda en el disco, así que al volver a abrir muestra tus datos en menos de un segundo y después se pone al día con lo que cambió mientras tanto.
 
-Medido en la máquina de desarrollo (un disco C: de 1 TB con 3,8 millones de archivos, como administrador):
+Medido en la máquina de desarrollo (un disco C: de 1 TB con 3,7 millones de archivos, como administrador):
 
 | | Resultado |
 | --- | --- |
-| Índice completo de C: | 7,1 s |
-| Datos en pantalla al volver a abrir | 0,87 s |
-| Búsqueda (percentil 95), sobre un índice sintético de 1,5 millones de entradas | 26 ms |
+| Índice completo de C: | 6,6 s |
+| Datos en pantalla al volver a abrir | 0,60 s |
+| Búsqueda (percentil 95) | 3–27 ms las búsquedas comunes; 162 ms «e», que encuentra 3,2 millones de archivos |
 | Un cambio en un archivo aparece | unos 0,2 s |
 
-Lo que queda pendiente es la memoria. En discos con millones de archivos, el índice ocupa unos 110 bytes por entrada (unos 510 MB para 4,8 millones de entradas). Achicarlo es el objetivo de la versión 0.2. Detalles en [`docs/es/Verification.md`](docs/es/Verification.md).
+El índice ocupa unos 69 bytes por entrada: 312 MB para los 4,75 millones de entradas de ese C: (en la versión 0.1 eran 495 MB). Detalles en [`docs/es/Verification.md`](docs/es/Verification.md).
 
 ## Bibliotecas
 

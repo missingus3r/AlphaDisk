@@ -302,3 +302,41 @@ Cómo se corrió cada medida (el exe vivo es `live_c-<hash>.exe`):
 - Búsqueda sintética: `cargo test --release --lib search_1_5m_p95 -- --ignored --nocapture` (`realistic_index(1_500_000)`).
 - C: real: compilar sin admin con `cargo test --release --test live_c --no-run` y correr el exe elevado:
   `node scripts/run-elevated.mjs "<live_c-<hash>.exe>" --ignored --nocapture --test-threads=1 live_c_index_bytes_and_search_p95`.
+
+## Verificación de la 0.2.0 (26/11/2026)
+
+Con admin, en el C: real, con la suite viva completa (`node scripts/run-elevated.mjs "<live_c-<hash>.exe>" --ignored
+--nocapture --test-threads=1`): **9 de 9 pasan** (54 s). La medida de memoria y búsqueda se corrió también sola, igual
+que la línea de base, y dio lo mismo.
+
+| Meta | 0.1 (línea de base) | 0.2.0 | Cumple |
+|---|---|---|---|
+| Índice ≤ 70 B por entrada | 109,2 B (494,9 MB) | **68,9 B (312,4 MB, 4.752.988 entradas)** | sí |
+| `e` p95, ≤ 1,10 × la 0.1 | 321,3 ms | 161,6 ms (0,50 ×) | sí |
+| `foto` p95 | 11,5 ms | 9,7 ms (0,84 ×) | sí |
+| `ext:mp4 tamaño:>100mb` p95 | 3,3 ms | 3,2 ms (0,97 ×) | sí |
+| `Microsoft` p95 | 25,8 ms | 27,3 ms (1,06 ×) | sí |
+| `system32\drivers` p95 | 227,3 ms | 47,3 ms (0,21 ×) | sí |
+| Índice completo de C: ≤ 15 s | 7,1 s | 6,6 s (lectura 5,9 s, árbol 0,7 s) | sí |
+| Total contra lo usado por NTFS | −0,22 % | −0,222 % | sí |
+| Datos al reabrir ≤ 2 s | 0,87 s | 0,60 s | sí |
+| Un cambio se ve en ≤ 2 s | 214 / 192 / 189 ms | 214 / 175 / 199 ms (crear / crecer / borrar) | sí |
+| MFT contra recorrido (carpeta `src` del repo) | iguales | iguales (51 entradas, 43 archivos) | sí |
+| Abrir y mostrar nunca como admin | sí | sí (integridad media; Explorador sin elevar) | sí |
+
+Contra los 50 ms del diseño original: `e` (3,2 M de resultados) sigue arriba (162 ms), `system32\drivers` queda en el
+límite (47 ms) y el resto está muy por debajo.
+
+**Qué se hizo para llegar** (diseño `specs/2026-11-26-alphadisk-0.2-design.md`):
+
+- A: fechas y tamaño asignado en u32, este en unidades del volumen.
+- C: hijos por ordinal de carpeta.
+- D: totales de carpeta compactos, sin el asignado repetido (es la suma de las categorías): 52 B por carpeta.
+- B + E: minúsculas al vuelo para los nombres ASCII, copia solo para los no ASCII; comparación sin pasar a minúsculas.
+- F: ordinal de carpeta por rango sobre un vector de bits.
+- G: tamaño en u32 con un mapa para los archivos de 4 GiB o más.
+- La búsqueda lee directo el tamaño y el asignado de las carpetas, y desempata por los primeros 8 bytes del nombre.
+
+En el camino de la verificación hubo dos corridas que no cumplían: 70,2 B por entrada, y `e`/`ext:` hasta 1,4 × más
+lentas. La causa era que el orden y el filtro de tamaño armaban la vista entera de cada carpeta. Se arregló antes de esta
+corrida.
