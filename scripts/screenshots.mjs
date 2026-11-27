@@ -23,6 +23,7 @@ if (!browser) throw new Error("no Edge or Chrome found");
 const e = encodeURIComponent;
 const HERO = "tipo:video tamaño:>500mb fecha:año";
 const SHOTS = [
+  ["home", "tab=search"],
   ["main", `tab=search&q=${e(HERO)}`],
   ["large", "tab=large"],
   ["folders", `tab=folders&folder=${e("C:\\Users\\usuario")}`],
