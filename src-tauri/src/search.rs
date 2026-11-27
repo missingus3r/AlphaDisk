@@ -30,7 +30,10 @@ pub fn search(idx: &Index, q: &Query, sort: SortKey, cancel: &(dyn Fn() -> bool 
     let resolved = q.resolve(idx);
     let n = idx.len();
     let blocks = n.div_ceil(BLOCK);
-    let parts: Vec<Option<Vec<(u64, EntryId)>>> = (0..blocks)
+    // Each hit carries its sort key and the first 8 bytes of its lowercase name: most ties break on those two
+    // integers, and only names equal that far go to `cmp_lower`.
+    let named = sort != SortKey::Path;
+    let parts: Vec<Option<Vec<(u64, u64, EntryId)>>> = (0..blocks)
         .into_par_iter()
         .map(|b| {
             if cancel() {
@@ -41,13 +44,13 @@ pub fn search(idx: &Index, q: &Query, sort: SortKey, cancel: &(dyn Fn() -> bool 
             let mut buf = String::new();
             for id in lo as u32..hi as u32 {
                 if q.matches_with(idx, id, &resolved, &mut buf) {
-                    out.push((sort_key(idx, q, sort, id), id));
+                    out.push((sort_key(idx, q, sort, id), if named { idx.lower_key8(id) } else { 0 }, id));
                 }
             }
             Some(out)
         })
         .collect();
-    let mut hits: Vec<(u64, EntryId)> = Vec::with_capacity(parts.iter().map(|p| p.as_ref().map_or(0, Vec::len)).sum());
+    let mut hits: Vec<(u64, u64, EntryId)> = Vec::with_capacity(parts.iter().map(|p| p.as_ref().map_or(0, Vec::len)).sum());
     for p in parts {
         hits.extend(p?);
     }
@@ -55,14 +58,14 @@ pub fn search(idx: &Index, q: &Query, sort: SortKey, cancel: &(dyn Fn() -> bool 
         return None;
     }
     if sort == SortKey::Path {
-        let mut keyed: Vec<(String, EntryId)> = hits.par_iter().map(|&(_, id)| (idx.path(id).to_lowercase(), id)).collect();
+        let mut keyed: Vec<(String, EntryId)> = hits.par_iter().map(|&(_, _, id)| (idx.path(id).to_lowercase(), id)).collect();
         keyed.par_sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
         return Some(keyed.into_iter().map(|(_, id)| id).collect());
     }
     hits.par_sort_unstable_by(|a, b| {
-        a.0.cmp(&b.0).then_with(|| idx.cmp_lower(a.1, idx, b.1)).then(a.1.cmp(&b.1))
+        a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then_with(|| idx.cmp_lower(a.2, idx, b.2)).then(a.2.cmp(&b.2))
     });
-    Some(hits.into_iter().map(|(_, id)| id).collect())
+    Some(hits.into_iter().map(|(_, _, id)| id).collect())
 }
 
 fn alloc_of(idx: &Index, id: EntryId) -> u64 {

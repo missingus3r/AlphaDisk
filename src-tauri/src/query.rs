@@ -421,7 +421,7 @@ fn glob_match(p: &[u8], t: &[u8]) -> bool {
 /// Logical size for files, subtree size for folders.
 fn entry_size(idx: &Index, id: EntryId) -> u64 {
     if idx.is_dir(id) {
-        idx.subtree(id).size
+        idx.subtree_size(id)
     } else {
         idx.size(id)
     }

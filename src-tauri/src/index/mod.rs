@@ -1278,6 +1278,23 @@ impl Index {
         }
     }
 
+    /// `subtree(dir).size` without building the whole view: what the size filter reads for every folder.
+    pub fn subtree_size(&self, dir: EntryId) -> u64 {
+        self.dir_ord(dir).map_or(0, |o| self.totals[o as usize].size)
+    }
+
+    /// The first 8 bytes of the lowercase name, big-endian and zero-padded. Two of these order names like
+    /// `cmp_lower` does as far as they reach (names never hold a NUL), so a sort breaks most ties on them and
+    /// calls `cmp_lower` only when they are equal.
+    pub fn lower_key8(&self, id: EntryId) -> u64 {
+        let (src, _) = self.lower_src(id);
+        let mut k = [0u8; 8];
+        for (d, &s) in k.iter_mut().zip(src) {
+            *d = s.to_ascii_lowercase();
+        }
+        u64::from_be_bytes(k)
+    }
+
     /// `subtree(dir).alloc` without building the whole view: what sorts and weights read for every folder.
     pub fn subtree_alloc(&self, dir: EntryId) -> u64 {
         match self.dir_ord(dir) {

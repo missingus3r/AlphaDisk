@@ -607,3 +607,20 @@ fn compaction_thresholds() {
     assert!(idx.dead_bytes() > 0);
     assert!(idx.compacted().unwrap().dead_bytes() == 0 && !idx.compacted().unwrap().needs_compaction());
 }
+
+#[test]
+fn lower_key8_orders_like_cmp_lower() {
+    // Where the 8-byte keys differ they must give `cmp_lower`'s order; where they are equal `cmp_lower` decides.
+    let idx = realistic_index(3_000);
+    let n = idx.len() as EntryId;
+    let mut decided = 0;
+    for a in 1..n {
+        let b = (a * 7 + 13) % n;
+        let (ka, kb) = (idx.lower_key8(a), idx.lower_key8(b));
+        if ka != kb {
+            decided += 1;
+            assert_eq!(ka.cmp(&kb), idx.cmp_lower(a, &idx, b), "{:?} vs {:?}", idx.name_lower(a), idx.name_lower(b));
+        }
+    }
+    assert!(decided > 1_000, "the keys decide most pairs ({decided})");
+}
