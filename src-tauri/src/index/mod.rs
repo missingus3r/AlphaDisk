@@ -122,11 +122,12 @@ pub struct DirTotals {
     pub by_cat: [u64; CATEGORY_COUNT],
 }
 
-/// What a folder stores: 60 bytes. `files` and `by_cat` (allocation units) saturate at `u32::MAX`.
+/// What a folder stores: 52 bytes. `files` and `by_cat` (allocation units) saturate at `u32::MAX`. The allocated
+/// total is not stored: every counted file is in exactly one category, so it is the sum of `by_cat` (a volume
+/// has at most 2³² clusters, so on a real disk no category of a folder can saturate).
 #[derive(Clone, Copy, Default)]
 #[repr(C, packed(4))]
 struct Totals {
-    alloc: u64,
     size: u64,
     files: u32,
     by_cat: [u32; CATEGORY_COUNT],
@@ -134,7 +135,6 @@ struct Totals {
 
 impl Totals {
     fn add(&mut self, o: &Totals) {
-        self.alloc = self.alloc.saturating_add(o.alloc);
         self.size = self.size.saturating_add(o.size);
         self.files = self.files.saturating_add(o.files);
         for i in 0..CATEGORY_COUNT {
@@ -142,7 +142,6 @@ impl Totals {
         }
     }
     fn sub(&mut self, o: &Totals) {
-        self.alloc = self.alloc.saturating_sub(o.alloc);
         self.size = self.size.saturating_sub(o.size);
         self.files = self.files.saturating_sub(o.files);
         for i in 0..CATEGORY_COUNT {
@@ -150,18 +149,18 @@ impl Totals {
         }
     }
     /// One file of `units` allocation units (`unit` bytes each).
-    fn of_file(size: u64, units: u32, unit: u32, cat: Category) -> Totals {
-        let mut t = Totals { alloc: units as u64 * unit as u64, size, files: 1, by_cat: [0; CATEGORY_COUNT] };
+    fn of_file(size: u64, units: u32, _unit: u32, cat: Category) -> Totals {
+        let mut t = Totals { size, files: 1, by_cat: [0; CATEGORY_COUNT] };
         t.by_cat[cat as usize] = units;
         t
     }
-    /// The public view: category bytes are units times `unit`.
+    /// The public view: category bytes are units times `unit`, and the allocated total is their sum.
     fn view(&self, unit: u32) -> DirTotals {
         let mut by_cat = [0u64; CATEGORY_COUNT];
         for i in 0..CATEGORY_COUNT {
             by_cat[i] = self.by_cat[i] as u64 * unit as u64;
         }
-        DirTotals { alloc: self.alloc, size: self.size, files: self.files as u64, by_cat }
+        DirTotals { alloc: by_cat.iter().sum(), size: self.size, files: self.files as u64, by_cat }
     }
 }
 
@@ -1276,6 +1275,17 @@ impl Index {
         match self.dir_ord(dir) {
             Some(o) => self.totals[o as usize].view(self.unit),
             None => DirTotals::default(),
+        }
+    }
+
+    /// `subtree(dir).alloc` without building the whole view: what sorts and weights read for every folder.
+    pub fn subtree_alloc(&self, dir: EntryId) -> u64 {
+        match self.dir_ord(dir) {
+            Some(o) => {
+                let by_cat = self.totals[o as usize].by_cat;
+                by_cat.iter().map(|&u| u as u64).sum::<u64>() * self.unit as u64
+            }
+            None => 0,
         }
     }
 

@@ -67,7 +67,7 @@ pub fn search(idx: &Index, q: &Query, sort: SortKey, cancel: &(dyn Fn() -> bool 
 
 fn alloc_of(idx: &Index, id: EntryId) -> u64 {
     if idx.is_dir(id) {
-        idx.subtree(id).alloc
+        idx.subtree_alloc(id)
     } else {
         idx.alloc(id)
     }

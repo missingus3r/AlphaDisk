@@ -16,7 +16,7 @@ pub struct FolderView {
 /// Size a child counts for: the subtree for folders, its own allocation for files.
 fn weight(idx: &Index, id: EntryId) -> u64 {
     if idx.is_dir(id) {
-        idx.subtree(id).alloc
+        idx.subtree_alloc(id)
     } else {
         idx.alloc(id)
     }

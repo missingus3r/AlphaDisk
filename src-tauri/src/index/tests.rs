@@ -322,7 +322,8 @@ fn alloc_is_kept_in_units_of_the_volume() {
     let mk = |idx: &mut Index, n: &str, size: u64, alloc: u64| idx.add(NewEntry { parent: ROOT, name: n, size, alloc, mtime: 0, flags: Flags(0) });
     let a = mk(&mut idx, "a", 1, 100);
     let b = mk(&mut idx, "b", 1, 8192);
-    let huge = mk(&mut idx, "c", 1, (u32::MAX as u64 + 5) * 4096);
+    // In a category of its own (the folder total of a category saturates at u32::MAX units, like the file).
+    let huge = mk(&mut idx, "c.mp4", 1, (u32::MAX as u64 + 5) * 4096);
     idx.finalize();
     assert_eq!((idx.alloc(a), idx.alloc(b)), (4096, 8192));
     assert_eq!(idx.alloc(huge), u32::MAX as u64 * 4096);
@@ -432,8 +433,8 @@ fn csr_has_one_start_per_folder() {
 }
 
 #[test]
-fn folder_totals_take_60_bytes() {
-    assert_eq!(std::mem::size_of::<Totals>(), 60);
+fn folder_totals_take_52_bytes() {
+    assert_eq!(std::mem::size_of::<Totals>(), 52);
 }
 
 #[test]
@@ -467,7 +468,10 @@ fn totals_saturate_instead_of_wrapping() {
     idx.finalize();
     let t = idx.subtree(ROOT);
     assert_eq!(t.by_cat[Category::Video as usize], u32::MAX as u64);
-    assert_eq!(t.alloc, 6 << 30);
+    // The allocated total is the sum of the categories, so it saturates with them (never on a real volume,
+    // which has at most 2^32 clusters); the logical size keeps counting.
+    assert_eq!(t.alloc, u32::MAX as u64);
+    assert_eq!(t.size, 6 << 30);
 }
 
 #[test]

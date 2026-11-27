@@ -107,7 +107,7 @@ pub fn running_processes() -> HashSet<String> {
 /// Size an item counts for: the whole subtree for folders, its own allocation for files.
 fn weight(idx: &Index, id: EntryId) -> u64 {
     if idx.is_dir(id) {
-        idx.subtree(id).alloc
+        idx.subtree_alloc(id)
     } else {
         idx.alloc(id)
     }
