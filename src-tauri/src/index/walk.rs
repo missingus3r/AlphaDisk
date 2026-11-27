@@ -533,7 +533,8 @@ mod tests {
             f.sync_all().unwrap();
         }
         let compressed = {
-            let mut f = fs::File::create(&comp).unwrap();
+            // FSCTL_SET_COMPRESSION needs read and write access to the file.
+            let mut f = fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&comp).unwrap();
             let format: u16 = 1; // COMPRESSION_FORMAT_DEFAULT
             let ok = ioctl(&f, FSCTL_SET_COMPRESSION, &format.to_le_bytes());
             if !ok {

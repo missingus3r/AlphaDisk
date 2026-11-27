@@ -569,7 +569,9 @@ fn big_files_keep_their_size() {
 
 #[test]
 fn compaction_thresholds() {
-    let file = |name: &str| NewEntry { parent: ROOT, name, size: 1, alloc: 1, mtime: 0, flags: Flags::default() };
+    fn file(name: &str) -> NewEntry<'_> {
+        NewEntry { parent: ROOT, name, size: 1, alloc: 1, mtime: 0, flags: Flags::default() }
+    }
     // The root plus 99 files: 100 slots, so a quarter is 25 tombstones.
     let mut idx = Index::new("C:");
     let files: Vec<EntryId> = (0..99).map(|i| idx.add(file(&format!("f{i}.txt")))).collect();
