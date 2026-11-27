@@ -13,11 +13,12 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use windows_sys::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED, INVALID_HANDLE_VALUE, NO_ERROR};
 use windows_sys::Win32::Storage::FileSystem::{
-    FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FIND_FIRST_EX_LARGE_FETCH,
-    WIN32_FIND_DATAW,
+    FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, GetCompressedFileSizeW,
+    FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_OFFLINE,
+    FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_ATTRIBUTE_SPARSE_FILE, FILE_ATTRIBUTE_SYSTEM, FIND_FIRST_EX_LARGE_FETCH, INVALID_FILE_SIZE, WIN32_FIND_DATAW,
 };
 
 const PROGRESS_EVERY: u64 = 50_000;
@@ -49,10 +50,50 @@ pub(crate) fn category_of(name: &str) -> Category {
     }
 }
 
+/// Files whose logical size says nothing about the space they take: sparse, compressed, or a cloud placeholder
+/// whose data is not (all) on the disk.
+pub(crate) const PHYSICAL_ATTRS: u32 =
+    FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_OFFLINE;
+
+/// Bytes the file's data takes on the disk (`GetCompressedFileSizeW` on the `\\?\` path): metadata only, the data
+/// is never read. `None` when it fails.
+pub(crate) fn on_disk_size(p: &Path) -> Option<u64> {
+    let mut w: Vec<u16> = p.as_os_str().encode_wide().collect();
+    let prefix: Vec<u16> = r"\\?\".encode_utf16().collect();
+    if !w.starts_with(&prefix) {
+        w.splice(0..0, prefix);
+    }
+    w.push(0);
+    let mut high = 0u32;
+    // SAFETY: `w` is a NUL-terminated wide path that lives through the call; `high` is a valid out pointer.
+    unsafe {
+        let low = GetCompressedFileSizeW(w.as_ptr(), &mut high);
+        if low == INVALID_FILE_SIZE && GetLastError() != NO_ERROR {
+            return None;
+        }
+        Some(((high as u64) << 32) | low as u64)
+    }
+}
+
+/// Whether the disk has to be asked for this file's real size. Never for `RECALL_ON_OPEN` ones: opening one could
+/// bring it down from the cloud.
+fn asks_disk(attrs: u32) -> bool {
+    attrs & PHYSICAL_ATTRS != 0 && attrs & FILE_ATTRIBUTE_RECALL_ON_OPEN == 0
+}
+
+/// Allocated bytes of a file, rounded up to `unit`: what it takes on the disk for sparse, compressed and cloud
+/// files (`asks_disk`), else its logical size.
+fn file_alloc(path: &Path, attrs: u32, size: u64, unit: u64) -> u64 {
+    let bytes = if asks_disk(attrs) { on_disk_size(path).unwrap_or(size) } else { size };
+    round_up(bytes, unit)
+}
+
 struct Raw {
     name: String,
     attrs: u32,
     size: u64,
+    /// Allocated bytes (`file_alloc`), computed on the lister's thread; 0 for folders.
+    alloc: u64,
     mtime: i64,
 }
 
@@ -76,8 +117,9 @@ fn wide_pattern(dir: &Path) -> Vec<u16> {
     out
 }
 
-/// Lists one folder. `Err(true)` means access denied, `Err(false)` any other failure (gone, etc.).
-fn list_dir(dir: &Path) -> Result<Vec<Raw>, bool> {
+/// Lists one folder, with each file's allocated bytes in `unit`s. `Err(true)` means access denied, `Err(false)` any
+/// other failure (gone, etc.).
+fn list_dir(dir: &Path, unit: u64) -> Result<Vec<Raw>, bool> {
     let pat = wide_pattern(dir);
     // SAFETY: `fd` is a valid out buffer for the whole search; the handle is closed before returning.
     unsafe {
@@ -92,12 +134,15 @@ fn list_dir(dir: &Path) -> Result<Vec<Raw>, bool> {
             let name = String::from_utf16_lossy(&fd.cFileName[..len]);
             if name != "." && name != ".." {
                 let ft = ((fd.ftLastWriteTime.dwHighDateTime as u64) << 32) | fd.ftLastWriteTime.dwLowDateTime as u64;
-                out.push(Raw {
-                    name,
-                    attrs: fd.dwFileAttributes,
-                    size: ((fd.nFileSizeHigh as u64) << 32) | fd.nFileSizeLow as u64,
-                    mtime: (ft / 10_000_000) as i64 - FILETIME_UNIX_DELTA,
-                });
+                let (attrs, size) = (fd.dwFileAttributes, ((fd.nFileSizeHigh as u64) << 32) | fd.nFileSizeLow as u64);
+                let alloc = if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                    0
+                } else if asks_disk(attrs) {
+                    file_alloc(&dir.join(&name), attrs, size, unit)
+                } else {
+                    round_up(size, unit)
+                };
+                out.push(Raw { name, attrs, size, alloc, mtime: (ft / 10_000_000) as i64 - FILETIME_UNIX_DELTA });
             }
             if FindNextFileW(h, &mut fd) == 0 {
                 break; // ERROR_NO_MORE_FILES, or an error that ends the listing with what was read
@@ -169,7 +214,7 @@ pub fn scan_walk(root: &Path, root_name: &str, unit: u64, background: bool, clou
     let spawn = |parent: EntryId, path: PathBuf| {
         let tx = tx.clone();
         pool.spawn(move || {
-            let (entries, denied) = match list_dir(&path) {
+            let (entries, denied) = match list_dir(&path, unit) {
                 Ok(e) => (e, false),
                 Err(d) => (Vec::new(), d),
             };
@@ -177,7 +222,8 @@ pub fn scan_walk(root: &Path, root_name: &str, unit: u64, background: bool, clou
         });
     };
 
-    let mut idx = Index::new(root_name);
+    // The index keeps `alloc` in the same units the listing rounds to (unit 1 would cap a file at 4 GiB).
+    let mut idx = Index::with_unit(root_name, unit.max(1));
     let mut prog = ScanProgress::default();
     let mut next_report = PROGRESS_EVERY;
     let mut pending = 1usize;
@@ -197,7 +243,7 @@ pub fn scan_walk(root: &Path, root_name: &str, unit: u64, background: bool, clou
             }
             let is_dir = r.attrs & FILE_ATTRIBUTE_DIRECTORY != 0;
             let flags = Flags(attr_flags(r.attrs));
-            let (size, alloc) = if is_dir { (0, 0) } else { (r.size, round_up(r.size, unit)) };
+            let (size, alloc) = if is_dir { (0, 0) } else { (r.size, r.alloc) };
             let id = idx.add(NewEntry { parent: l.parent, name: &r.name, size, alloc, mtime: r.mtime, flags });
             if is_dir {
                 if r.attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
@@ -243,10 +289,12 @@ fn mtime_of(m: &std::fs::Metadata) -> i64 {
 /// Metadata of a path without following links (`None` when it does not exist or cannot be read).
 pub fn stat_path(p: &Path, unit: u64) -> Option<PathMeta> {
     let m = std::fs::symlink_metadata(p).ok()?;
-    let is_dir = m.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0;
+    let attrs = m.file_attributes();
+    let is_dir = attrs & FILE_ATTRIBUTE_DIRECTORY != 0;
     let size = if is_dir { 0 } else { m.len() };
-    let reparse = m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
-    Some(PathMeta { is_dir, size, alloc: if is_dir { 0 } else { round_up(size, unit) }, mtime: mtime_of(&m), reparse })
+    let reparse = attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+    let alloc = if is_dir { 0 } else { file_alloc(p, attrs, size, unit) };
+    Some(PathMeta { is_dir, size, alloc, mtime: mtime_of(&m), reparse })
 }
 
 /// The entries of folder `dir` with their metadata, from the disk (empty when it cannot be read).
@@ -453,6 +501,108 @@ mod tests {
         assert_eq!(idx.subtree(ROOT).alloc, 4096 + 8192);
         assert!(idx.mtime(c) > 1_600_000_000);
         assert_eq!(idx.path(c), t.path().join("a").join("b").join("c.txt").to_string_lossy());
+    }
+
+    /// `DeviceIoControl` on an open file, with no output buffer; false when it fails.
+    fn ioctl(f: &fs::File, code: u32, input: &[u8]) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+        let (ptr, len) = if input.is_empty() { (std::ptr::null(), 0) } else { (input.as_ptr() as *const _, input.len() as u32) };
+        let mut ret = 0u32;
+        // SAFETY: the handle is the open file; the input buffer lives through the call; no output.
+        unsafe { DeviceIoControl(f.as_raw_handle() as _, code, ptr, len, std::ptr::null_mut(), 0, &mut ret, std::ptr::null_mut()) != 0 }
+    }
+
+    #[test]
+    fn sparse_and_compressed_files_count_what_they_take() {
+        use std::io::Write;
+        use windows_sys::Win32::System::Ioctl::{FILE_ZERO_DATA_INFORMATION, FSCTL_SET_COMPRESSION, FSCTL_SET_SPARSE, FSCTL_SET_ZERO_DATA};
+        const MIB: u64 = 1 << 20;
+        let t = tempfile::tempdir().unwrap();
+        let (sparse, comp, plain) = (t.path().join("sparse.bin"), t.path().join("comp.bin"), t.path().join("plain.bin"));
+        {
+            // 10 MiB logical, only the first 64 KiB written; the rest is a hole.
+            let mut f = fs::File::create(&sparse).unwrap();
+            f.write_all(&vec![7u8; 64 << 10]).unwrap();
+            assert!(ioctl(&f, FSCTL_SET_SPARSE, &[]), "FSCTL_SET_SPARSE: {}", io::Error::last_os_error());
+            f.set_len(10 * MIB).unwrap();
+            let z = FILE_ZERO_DATA_INFORMATION { FileOffset: 64 << 10, BeyondFinalZero: (10 * MIB) as i64 };
+            // SAFETY: plain old data viewed as bytes for the call.
+            let raw = unsafe { std::slice::from_raw_parts(&z as *const _ as *const u8, std::mem::size_of::<FILE_ZERO_DATA_INFORMATION>()) };
+            assert!(ioctl(&f, FSCTL_SET_ZERO_DATA, raw), "FSCTL_SET_ZERO_DATA: {}", io::Error::last_os_error());
+            f.sync_all().unwrap();
+        }
+        let compressed = {
+            let mut f = fs::File::create(&comp).unwrap();
+            let format: u16 = 1; // COMPRESSION_FORMAT_DEFAULT
+            let ok = ioctl(&f, FSCTL_SET_COMPRESSION, &format.to_le_bytes());
+            if !ok {
+                println!("FSCTL_SET_COMPRESSION falló ({}): se saltea la parte comprimida", io::Error::last_os_error());
+            }
+            f.write_all(&vec![0u8; MIB as usize]).unwrap();
+            f.sync_all().unwrap();
+            ok
+        };
+        fs::write(&plain, vec![1u8; MIB as usize]).unwrap();
+
+        let idx = scan(t.path(), 4096);
+        assert_eq!(idx.unit(), 4096, "the walk keeps alloc in the volume's units");
+        let id = |n: &str| idx.find_child(ROOT, n).unwrap();
+        let s = on_disk_size(&sparse).expect("on-disk size of the sparse file");
+        assert_eq!(idx.alloc(id("sparse.bin")), round_up(s, 4096));
+        assert!(idx.alloc(id("sparse.bin")) < MIB, "sparse: {}", idx.alloc(id("sparse.bin")));
+        assert_eq!(idx.size(id("sparse.bin")), 10 * MIB);
+        if compressed {
+            let c = on_disk_size(&comp).expect("on-disk size of the compressed file");
+            assert_eq!(idx.alloc(id("comp.bin")), round_up(c, 4096));
+            assert!(idx.alloc(id("comp.bin")) < 512 << 10, "compressed: {}", idx.alloc(id("comp.bin")));
+        }
+        assert_eq!(idx.size(id("comp.bin")), MIB);
+        assert_eq!((idx.size(id("plain.bin")), idx.alloc(id("plain.bin"))), (MIB, MIB));
+        for (p, n) in [(&sparse, "sparse.bin"), (&comp, "comp.bin"), (&plain, "plain.bin")] {
+            assert_eq!(stat_path(p, 4096).unwrap().alloc, idx.alloc(id(n)), "live changes see the same size: {n}");
+        }
+    }
+
+    #[test]
+    fn onedrive_placeholders_stay_online_only() {
+        let Some(root) = std::env::var_os("OneDrive").map(PathBuf::from).filter(|p| p.is_dir()) else {
+            println!("sin OneDrive: se saltea");
+            return;
+        };
+        // Up to 20 online-only files, looking at most at 2000 entries and 3 levels (metadata only).
+        let (mut found, mut seen, mut level) = (Vec::new(), 0usize, vec![root]);
+        for _ in 0..3 {
+            let mut next = Vec::new();
+            for dir in level {
+                let Ok(rd) = fs::read_dir(&dir) else { continue };
+                for e in rd.flatten() {
+                    seen += 1;
+                    if seen > 2000 || found.len() >= 20 {
+                        break;
+                    }
+                    let Ok(m) = e.metadata() else { continue };
+                    let a = m.file_attributes();
+                    if a & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                        if a & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+                            next.push(e.path());
+                        }
+                    } else if a & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS != 0 && a & FILE_ATTRIBUTE_RECALL_ON_OPEN == 0 {
+                        found.push(e.path());
+                    }
+                }
+            }
+            level = next;
+        }
+        if found.is_empty() {
+            println!("sin marcadores de OneDrive: se saltea");
+            return;
+        }
+        for p in &found {
+            assert_eq!(stat_path(p, 4096).unwrap().alloc, round_up(on_disk_size(p).unwrap(), 4096), "{}", p.display());
+            let after = fs::symlink_metadata(p).unwrap().file_attributes();
+            assert!(after & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS != 0, "{} was brought down", p.display());
+        }
     }
 
     #[test]
