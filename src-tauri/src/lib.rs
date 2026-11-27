@@ -102,6 +102,7 @@ pub fn run() {
             commands::page,
             commands::large,
             commands::folder,
+            commands::treemap,
             commands::types,
             commands::projects,
             commands::cleanup,

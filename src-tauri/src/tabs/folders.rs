@@ -14,7 +14,7 @@ pub struct FolderView {
 }
 
 /// Size a child counts for: the subtree for folders, its own allocation for files.
-fn weight(idx: &Index, id: EntryId) -> u64 {
+pub(crate) fn weight(idx: &Index, id: EntryId) -> u64 {
     if idx.is_dir(id) {
         idx.subtree_alloc(id)
     } else {
@@ -41,11 +41,13 @@ pub fn keep_matching(idx: &Index, ids: &mut Vec<EntryId>, filter: &Query) {
     });
 }
 
-/// Folder `id` of `idx` with the children that pass `filter`. An id that is not a live folder (never
-/// existed, deleted, a file) shows the root. A query with nothing in it keeps every child.
-pub fn folder(idx: &Index, id: Option<EntryId>, filter: &Query) -> FolderView {
-    let id = id.filter(|&i| (i as usize) < idx.len() && idx.is_live(i) && idx.is_dir(i)).unwrap_or(ROOT);
+/// `id` when it is a live folder of `idx`; the root otherwise (never existed, deleted, a file).
+pub(crate) fn live_folder(idx: &Index, id: Option<EntryId>) -> EntryId {
+    id.filter(|&i| (i as usize) < idx.len() && idx.is_live(i) && idx.is_dir(i)).unwrap_or(ROOT)
+}
 
+/// From the volume root down to `id`, each with its name (the root's is the volume's, `C:`).
+pub(crate) fn crumbs(idx: &Index, id: EntryId) -> Vec<(EntryId, String)> {
     let mut crumbs = Vec::new();
     let mut cur = id;
     for _ in 0..4096 {
@@ -56,6 +58,14 @@ pub fn folder(idx: &Index, id: Option<EntryId>, filter: &Query) -> FolderView {
         cur = idx.parent(cur);
     }
     crumbs.reverse();
+    crumbs
+}
+
+/// Folder `id` of `idx` with the children that pass `filter`. An id that is not a live folder (never
+/// existed, deleted, a file) shows the root. A query with nothing in it keeps every child.
+pub fn folder(idx: &Index, id: Option<EntryId>, filter: &Query) -> FolderView {
+    let id = live_folder(idx, id);
+    let crumbs = crumbs(idx, id);
 
     let mut children = idx.children(id);
     keep_matching(idx, &mut children, filter);

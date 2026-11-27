@@ -4,6 +4,7 @@ pub mod cleanup;
 pub mod folders;
 pub mod large;
 pub mod projects;
+pub mod treemap;
 pub mod types;
 
 use crate::index::{EntryId, Index};
@@ -170,6 +171,37 @@ pub struct CleanupRow {
 
 /// Children sent to the window at most (a folder can hold hundreds of thousands).
 pub const FOLDER_ROWS: usize = 5000;
+
+/// Blocks of the map at most, whatever the window asks for (it asks for about 4.000).
+pub const MAX_MAP_NODES: usize = 20_000;
+
+/// Reply of the `treemap` command: the folder shown (like Carpetas: its path, totals and epoch), its full path to
+/// build the paths of its blocks, and the blocks (see `treemap::treemap`).
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MapPage {
+    pub id: EntryId,
+    /// The epoch of the index `id` belongs to: send it back with `id` (another epoch shows the root).
+    pub epoch: u64,
+    pub crumbs: Vec<Crumb>,
+    pub totals: FolderTotals,
+    pub path: String,
+    pub nodes: Vec<treemap::MapNode>,
+}
+
+impl MapPage {
+    pub fn of(view: treemap::MapView, epoch: u64, path: String) -> MapPage {
+        let t = &view.totals;
+        MapPage {
+            id: view.id,
+            epoch,
+            crumbs: view.crumbs.into_iter().map(|(id, name)| Crumb { id, name }).collect(),
+            totals: FolderTotals { alloc: t.alloc, size: t.size, files: t.files, by_cat: t.by_cat.to_vec() },
+            path,
+            nodes: view.nodes,
+        }
+    }
+}
 
 impl FolderPage {
     /// The page of `view`, from the index of `epoch`, without rows (the engine fills them in).

@@ -3,7 +3,7 @@ use crate::elevation::{self, Relaunch};
 use crate::engine::{system_clock, Engine, Sink};
 use crate::query::parse;
 use crate::index::EntryId;
-use crate::tabs::{apps, folders, CleanupRow, large::page_of, projects, types::CatTotal, FolderPage, HeavyRow, LargePage, ProjectRow, Stamp, TabCache, FOLDER_ROWS};
+use crate::tabs::{apps, folders, treemap, CleanupRow, large::page_of, projects, types::CatTotal, FolderPage, HeavyRow, LargePage, MapPage, ProjectRow, Stamp, TabCache, FOLDER_ROWS, MAX_MAP_NODES};
 use crate::model::{AppStatus, EntryRow, SearchPage, SortKey, VolumeInfo, VolumeStatus};
 use crate::protected::{blocked_reason, ProtectedEnv};
 use crate::shell::{self, RecycleReport};
@@ -133,6 +133,23 @@ pub(crate) fn folder_page(e: &Engine, letter: &str, id: Option<EntryId>, epoch: 
         let mut page = FolderPage::of(&view, now);
         page.rows = rows(&view.children[..view.children.len().min(FOLDER_ROWS)]);
         page
+    })
+}
+
+/// «Mapa»: the blocks under folder `id` of `letter` (at most `max_nodes`, see `treemap::treemap`). Like Carpetas,
+/// `id` counts only with the `epoch` it came with; otherwise the root is shown. `None` when the volume is not indexed.
+#[tauri::command]
+pub async fn treemap(engine: State<'_, Arc<Engine>>, letter: String, id: Option<EntryId>, epoch: Option<u64>, max_nodes: usize) -> Result<Option<MapPage>, String> {
+    blocking(&engine, move |e| map_page(&e, &letter, id, epoch, max_nodes)).await
+}
+
+pub(crate) fn map_page(e: &Engine, letter: &str, id: Option<EntryId>, epoch: Option<u64>, max_nodes: usize) -> Option<MapPage> {
+    e.with_index_rows(letter, |idx, now, _| {
+        // An id of a replaced index is another entry of this one.
+        let id = id.filter(|_| epoch == Some(now));
+        let view = treemap::treemap(idx, id, max_nodes.clamp(1, MAX_MAP_NODES));
+        let path = idx.path(view.id);
+        MapPage::of(view, now, path)
     })
 }
 
@@ -368,6 +385,30 @@ mod tests {
         assert_eq!(after.id, crate::index::ROOT);
         assert!(after.epoch > root.epoch);
         assert_eq!(after.rows[0].name, "pics");
+        e.shutdown();
+    }
+
+    #[test]
+    fn treemap_from_another_epoch_shows_the_root() {
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir_all(t.path().join("pics").join("viaje")).unwrap();
+        fs::write(t.path().join("pics").join("viaje").join("a.jpg"), vec![0u8; 5000]).unwrap();
+        let (e, _d) = ready_engine(t.path());
+        let root = map_page(&e, "T:", None, None, 4000).unwrap();
+        assert_eq!(root.nodes[0].id, Some(crate::index::ROOT));
+        let pics = root.nodes.iter().find(|n| n.name == "pics").unwrap().id.unwrap();
+        let shown = map_page(&e, "T:", Some(pics), Some(root.epoch), 4000).unwrap();
+        assert_eq!((shown.id, shown.epoch), (pics, root.epoch));
+        assert_eq!(shown.nodes[1].name, "viaje");
+        assert!(shown.path.ends_with("pics"), "{}", shown.path);
+        // The index is replaced: the id would be another entry of the new one.
+        e.rescan_for_test("T:");
+        let after = map_page(&e, "T:", Some(pics), Some(root.epoch), 4000).unwrap();
+        assert_eq!(after.id, crate::index::ROOT);
+        assert!(after.epoch > root.epoch);
+        // A cap of 0 still answers with the folder itself.
+        assert_eq!(map_page(&e, "T:", None, None, 0).unwrap().nodes.len(), 1);
+        assert!(map_page(&e, "Z:", None, None, 4000).is_none(), "a volume that is not indexed");
         e.shutdown();
     }
 
