@@ -340,3 +340,12 @@ límite (47 ms) y el resto está muy por debajo.
 En el camino de la verificación hubo dos corridas que no cumplían: 70,2 B por entrada, y `e`/`ext:` hasta 1,4 × más
 lentas. La causa era que el orden y el filtro de tamaño armaban la vista entera de cada carpeta. Se arregló antes de esta
 corrida.
+
+**La versión instalada** (`%LOCALAPPDATA%\AlphaDisk\versiones\0.2.0`, abierta desde el acceso directo con
+`--bench`; el usuario aceptó el aviso de Windows):
+
+- Primera vez: `snapshot rejected C:` y `G:` (índices de la 0.1, formato 1). C: se rehace por la MFT en 7,1 s
+  (3.701.144 archivos, índice 327,6 MB) y G: por recorrido en 15,4 s (263.735 archivos, 16,5 MB). Al cerrar se guardan
+  los dos (C: 234 MB en disco, G: 13 MB).
+- Memoria privada de la app (la parte de Rust, sin la WebView): 365 MB, contra 562 MB de la 0.1.1.
+- Segunda vez: `snapshot load C:` en 723 ms y `G:` en 45 ms; el journal se pone al día en 51 ms (129 registros).
