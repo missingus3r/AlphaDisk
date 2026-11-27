@@ -54,6 +54,10 @@ function StatusLine(props: { s: VolumeStatus }) {
           >
             <span class="dot error" />
             <span>{t("No se pudo leer {letter}: {error}", { letter: s().letter, error: s().error ?? "" })}</span>
+            {/* A drive that went away keeps its last index on screen until it comes back. */}
+            <Show when={s().stale}>
+              <span class="status-stale">{t("puede estar desactualizado")}</span>
+            </Show>
           </Show>
         }
       >

@@ -32,6 +32,11 @@ pub fn capacity_free(path: &str) -> (u64, u64) {
     }
 }
 
+/// `(cloud, fs)` of `letter` among the mounted volumes `known` (`list_volumes`); `None` when it is not there.
+pub fn volume_now(known: &[VolumeInfo], letter: &str) -> Option<(bool, String)> {
+    known.iter().find(|k| k.letter.eq_ignore_ascii_case(letter)).map(|k| (k.cloud, k.fs.clone()))
+}
+
 /// Allocation unit used for cloud drives, whose sizes are not on-disk clusters.
 pub const CLOUD_UNIT: u64 = 4096;
 
@@ -119,6 +124,14 @@ mod tests {
 
     fn vol(letter: &str, label: &str, fs: &str) -> VolumeInfo {
         VolumeInfo { letter: letter.into(), label: label.into(), fs: fs.into(), capacity: 0, free: 0, cloud: is_cloud(label, fs), selected: false }
+    }
+
+    #[test]
+    fn volume_now_reads_cloud_and_fs() {
+        let known = [vol("G:", "Google Drive", "FAT32"), vol("D:", "Datos", "NTFS")];
+        assert_eq!(volume_now(&known, "g:"), Some((true, "FAT32".to_string())));
+        assert_eq!(volume_now(&known, "D:"), Some((false, "NTFS".to_string())));
+        assert_eq!(volume_now(&known, "H:"), None);
     }
 
     #[test]

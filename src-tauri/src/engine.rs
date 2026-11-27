@@ -37,7 +37,7 @@ use crate::model::{AppStatus, Category, EntryRow, Mode, Phase, SearchPage, SortK
 use crate::query::{parse, Clock};
 use crate::search::{merge, search};
 use crate::settings::Settings;
-use crate::volumes::{alloc_unit, capacity_free, cluster_size, default_selection, list_volumes, volume_serial};
+use crate::volumes::{alloc_unit, capacity_free, cluster_size, default_selection, list_volumes, volume_now, volume_serial};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -62,6 +62,8 @@ const PARENT_ROUNDS: usize = 8;
 const LOST_PAUSE_SECS: u64 = 60;
 /// The indexes are saved this often (and when the app closes).
 const SAVE_SECS: u64 = 10 * 60;
+/// A selected volume that is not there (a drive not mounted yet, a USB disk out) is looked for this often.
+const MISSING_RETRY_SECS: u64 = 60;
 
 /// How following a walked volume ended.
 enum Live {
@@ -156,6 +158,8 @@ struct Vol {
     saved: Mutex<Option<Mark>>,
     status: Mutex<VolumeStatus>,
     run: Mutex<Run>,
+    /// Its root was not there (`set_missing`): `retry_missing` starts it again when it is.
+    missing: AtomicBool,
 }
 
 struct LastSearch {
@@ -373,17 +377,90 @@ impl Engine {
         } else {
             *lock(&self.selected) = default_selection(&list_volumes());
         }
-        // The indexes are saved every 10 minutes until `shutdown`.
         let me = self.clone();
-        std::thread::spawn(move || loop {
-            for _ in 0..SAVE_SECS {
-                if me.closing.load(Ordering::Relaxed) {
-                    return;
-                }
-                std::thread::sleep(Duration::from_secs(1));
+        std::thread::spawn(move || me.housekeeping());
+    }
+
+    /// The 1 s tick `start` launches, until `shutdown`: saves the indexes every `SAVE_SECS` and looks for the
+    /// missing volumes every `MISSING_RETRY_SECS`.
+    fn housekeeping(self: Arc<Self>) {
+        let mut tick: u64 = 0;
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            if self.closing.load(Ordering::Relaxed) {
+                return;
             }
-            me.save_snapshots();
+            tick += 1;
+            if tick % MISSING_RETRY_SECS == 0 {
+                self.retry_missing();
+            }
+            if tick % SAVE_SECS == 0 {
+                self.save_snapshots();
+            }
+        }
+    }
+
+    /// The volume's root is not there (a drive not mounted, a folder gone): Error «no disponible», never up to
+    /// date. An index on screen stays, marked `stale`. `retry_missing` looks for it again.
+    fn set_missing(&self, vol: &Vol) {
+        vol.missing.store(true, Ordering::SeqCst);
+        let shown = read(&vol.index).is_some();
+        let s = self.update(vol, |s| {
+            s.phase = Phase::Error;
+            s.error = Some("no disponible".to_string());
+            s.up_to_date = false;
+            s.stale = shown;
         });
+        self.sink.progress(&s);
+    }
+
+    /// Every missing volume that is there now starts again from scratch (`add_volume`), with its info read anew:
+    /// serial (which names its saved index), whether it is a cloud drive, and so its mode. Its index, if it had
+    /// one, is saved first, and the window is told its rows are gone (`reset`). A drive root (`X:\`) must be
+    /// among the mounted volumes and still selected; any other root (a folder, in tests) is there when the
+    /// folder exists. Returns how many started.
+    pub(crate) fn retry_missing(self: &Arc<Self>) -> usize {
+        let missing: Vec<Arc<Vol>> = self.active_vols().into_iter().filter(|v| v.missing.load(Ordering::SeqCst)).collect();
+        if missing.is_empty() {
+            return 0;
+        }
+        let known = list_volumes();
+        let selected = lock(&self.selected).clone();
+        let mut started = 0;
+        for v in missing {
+            let root = v.root.to_string_lossy();
+            let drive_root = root.len() == 3 && root.ends_with(":\\");
+            let (cloud, mode) = if drive_root {
+                if !selected.iter().any(|s| s.eq_ignore_ascii_case(&v.letter)) {
+                    continue;
+                }
+                let Some((cloud, fs)) = volume_now(&known, &v.letter) else { continue };
+                (cloud, pick_mode(self.elevated, &fs, cloud))
+            } else {
+                if !v.root.is_dir() {
+                    continue;
+                }
+                (v.cloud, lock(&v.status).mode)
+            };
+            let had_index = read(&v.index).is_some();
+            if had_index {
+                self.save_volume(&v);
+            }
+            self.add_volume(&v.letter, v.root.clone(), cloud, mode);
+            if had_index {
+                self.sink.reset(&v.letter);
+            }
+            started += 1;
+        }
+        started
+    }
+
+    /// Tests: the volume's root went away while it was indexed (its thread stops, the index stays).
+    #[cfg(test)]
+    pub(crate) fn lose_for_test(&self, letter: &str) {
+        let v = self.find_active(letter).expect("an active volume");
+        lock(&v.run).cancel.store(true, Ordering::Relaxed);
+        self.set_missing(&v);
     }
 
     pub fn volumes(&self) -> Vec<VolumeInfo> {
@@ -644,6 +721,7 @@ impl Engine {
                     error: None,
                 }),
                 run: Mutex::new(Run { cancel: cancel.clone() }),
+                missing: AtomicBool::new(false),
             });
             vols.push(vol.clone());
             vol
@@ -671,6 +749,11 @@ impl Engine {
     }
 
     fn run_volume(self: Arc<Self>, vol: Arc<Vol>, cancel: Arc<AtomicBool>) {
+        // Not there (a drive not mounted yet): nothing is loaded, since its serial cannot be read either.
+        if !vol.root.exists() {
+            self.set_missing(&vol);
+            return;
+        }
         // The saved index goes on screen first, before anything is read from the volume.
         let mut saved = self.load_snapshot(&vol, &cancel);
         #[cfg(test)]
@@ -759,11 +842,14 @@ impl Engine {
             }
             let idx = match scanned {
                 Ok(i) => i,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    self.set_missing(&vol);
+                    return;
+                }
                 Err(e) => {
-                    let msg = if e.kind() == std::io::ErrorKind::NotFound { "no disponible".to_string() } else { e.to_string() };
                     let s = self.update(&vol, |s| {
                         s.phase = Phase::Error;
-                        s.error = Some(msg);
+                        s.error = Some(e.to_string());
                     });
                     self.sink.progress(&s);
                     return;
@@ -1535,6 +1621,79 @@ mod tests {
         assert_eq!(names("informe", SortKey::Match), ["informe", "informe viejo.pdf", "informes.zip", "mi informe.txt"]);
         assert_eq!(names("txt", SortKey::Name), ["a.txt", "b.txt", "c.txt", "d.txt", "mi informe.txt"]);
         e.shutdown();
+    }
+
+    #[test]
+    fn missing_volume_starts_when_it_appears() {
+        let data = tempfile::tempdir().unwrap();
+        let log = data.path().join("bench.jsonl");
+        let parent = tempfile::tempdir().unwrap();
+        let (root, away) = (parent.path().join("drive"), parent.path().join("drive-fuera"));
+        fs::create_dir_all(root.join("pics")).unwrap();
+        fs::write(root.join("a.txt"), b"a").unwrap();
+        fs::write(root.join("pics").join("foto.jpg"), vec![0u8; 5000]).unwrap();
+        // A: indexed as a cloud drive, saved on close.
+        {
+            let e = Engine::new(data.path().to_path_buf(), Arc::new(Rec::default()), false);
+            e.add_root("G:", root.clone(), true);
+            wait_phase(&e, "G:", Phase::Ready);
+            e.shutdown();
+        }
+        // B starts while the drive is not there.
+        rename_retrying(&root, &away);
+        let e = Engine::new(data.path().to_path_buf(), Arc::new(Rec::default()), false);
+        e.set_bench(Some(log.clone()));
+        e.hold_scans.store(true, Ordering::SeqCst);
+        e.add_root("G:", root.clone(), true);
+        let s = wait_phase(&e, "G:", Phase::Error);
+        assert_eq!(s.error.as_deref(), Some("no disponible"));
+        assert!(!s.stale, "nothing was loaded: {s:?}");
+        assert_eq!(e.retry_missing(), 0, "still not there");
+        // It comes back: it starts again, its saved index on screen first.
+        rename_retrying(&away, &root);
+        assert_eq!(e.retry_missing(), 1);
+        let s = wait_status(&e, "G:", |s| s.files == 2);
+        assert!(matches!(s.phase, Phase::Loading | Phase::Scanning), "{s:?}");
+        assert_eq!(bench_lines(&log, "snapshot load G:").len(), 1);
+        e.hold_scans.store(false, Ordering::SeqCst);
+        let s = wait_phase(&e, "G:", Phase::Ready);
+        assert!(s.up_to_date, "{s:?}");
+        let page = e.search("foto", SortKey::Match);
+        assert_eq!(page.total, 1);
+        assert!(page.rows[0].cloud);
+        assert_eq!(e.status().volumes.len(), 1);
+        e.shutdown();
+    }
+
+    #[test]
+    fn a_volume_that_goes_away_keeps_its_index_stale() {
+        let (e, rec, _d) = engine();
+        let t = tempfile::tempdir().unwrap();
+        fs::write(t.path().join("foto.jpg"), b"1").unwrap();
+        e.add_root("T:", t.path().to_path_buf(), false);
+        wait_phase(&e, "T:", Phase::Ready);
+        e.lose_for_test("T:");
+        let s = e.status().volumes.into_iter().find(|v| v.letter == "T:").unwrap();
+        assert_eq!((s.phase, s.error.as_deref(), s.stale), (Phase::Error, Some("no disponible"), true), "{s:?}");
+        assert_eq!(e.search("foto", SortKey::Match).total, 1, "the index stays on screen");
+        assert_eq!(e.retry_missing(), 1, "the folder is there");
+        let s = wait_phase(&e, "T:", Phase::Ready);
+        assert!(!s.stale, "{s:?}");
+        assert!(rec.resets.lock().unwrap().iter().any(|l| l == "T:"), "the old slot's rows are gone");
+        assert_eq!(e.status().volumes.len(), 1);
+        assert_eq!(e.search("foto", SortKey::Match).total, 1);
+        e.shutdown();
+    }
+
+    /// `fs::rename`, retried for a few seconds: a watcher that just stopped can keep the folder open a moment.
+    fn rename_retrying(from: &Path, to: &Path) {
+        for _ in 0..100 {
+            if fs::rename(from, to).is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        fs::rename(from, to).unwrap();
     }
 
     #[test]
