@@ -17,7 +17,7 @@ export function TitleBar(props: { tabs: boolean }) {
     <header class="titlebar" data-tauri-drag-region>
       <nav class="tabs" data-tauri-drag-region>
         <For each={props.tabs ? TABS : []}>
-          {(item, i) => (
+          {(item) => (
             <button
               class="tab"
               classList={{ active: tab() === item.id }}
@@ -30,7 +30,6 @@ export function TitleBar(props: { tabs: boolean }) {
               <span class="tab-label" data-text={t(item.label)}>
                 {t(item.label)}
               </span>
-              <span class="tab-num">{i() + 1}</span>
             </button>
           )}
         </For>

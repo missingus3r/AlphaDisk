@@ -90,7 +90,7 @@ export const SHORTCUTS: { keys: string[]; label: string }[] = [
   { keys: ["/"], label: k("Filtrar la lista de la pestaña") },
   { keys: ["c"], label: k("Agrupar por tipo o por carpeta (en Grandes)") },
   { keys: [k("clic")], label: k("Ordenar Buscar por coincidencia, nombre, tamaño, fecha o carpeta (arriba de la lista)") },
-  { keys: ["1", "…", "7"], label: k("Cambiar de pestaña") },
+  { keys: ["1", "…", String(TAB_IDS.length)], label: k("Cambiar de pestaña") },
   { keys: [k("retroceso")], label: k("Subir a la carpeta de arriba (en Carpetas)") },
   { keys: ["Esc"], label: k("Limpiar el cuadro de búsqueda") },
   { keys: ["Ctrl", "F"], label: k("Ir al buscador (también Ctrl K)") },

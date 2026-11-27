@@ -110,3 +110,8 @@ test("the help lists every shortcut with a label", () => {
     expect(s.label.length).toBeGreaterThan(0);
   }
 });
+
+test("the help's tab range ends at the last tab", () => {
+  const range = SHORTCUTS.find((s) => s.label === "Cambiar de pestaña");
+  expect(range?.keys).toEqual(["1", "…", String(TAB_IDS.length)]);
+});

@@ -76,10 +76,8 @@ kbd {
 .tab:hover { color: var(--fg-2); }
 .tab-label { display: inline-flex; flex-direction: column; }
 .tab-label::after { content: attr(data-text); font-weight: 600; height: 0; overflow: hidden; visibility: hidden; }
-.tab-num { font-size: 10.5px; color: var(--fg-faint); }
 .tab.active { color: var(--fg); }
 .tab.active .tab-label { font-weight: 600; }
-.tab.active .tab-num { color: var(--fg-dim); }
 /* The active mark: a short flat bar under the label. */
 .tab.active::after {
   content: "";
