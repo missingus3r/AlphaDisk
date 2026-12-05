@@ -1,6 +1,5 @@
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import * as api from "./api";
-import { DiskCards } from "./DiskCards";
 import { formatCount, formatSize } from "./format";
 import { t } from "./i18n";
 import { isWindows } from "./platform";
@@ -184,9 +183,9 @@ function Breadcrumbs(props: { crumbs: Crumb[]; go?: (id: number) => void }) {
 }
 
 /**
- * The same in every tab: the title (with the path and size of the folder shown in Carpetas and the Mapa), the disks
- * with their figures side by side and the indexing status on the left; the volume selector and the top box (search
- * in Buscar, filter elsewhere) on the right.
+ * The same in every tab: one line with the title (and the path and size of the folder shown in Carpetas and the
+ * Mapa), the indexing status and the volume selector; under it the top box (search in Buscar, filter elsewhere)
+ * across the whole width. The disks and their figures go under the grid (`DiskCards`).
  */
 export function Header() {
   const title = () => t(TABS.find((x) => x.id === tab())!.title);
@@ -196,7 +195,7 @@ export function Header() {
 
   return (
     <section class="header">
-      <div class="header-main">
+      <div class="header-top">
         <div class="header-title">
           <span>{title()}</span>
           <Show when={place()}>
@@ -208,7 +207,6 @@ export function Header() {
             )}
           </Show>
         </div>
-        <DiskCards />
         <div class="header-figures">
           <Show when={headerStatus()}>{(s) => <StatusLine s={s()} />}</Show>
           {/* Linux has no fast mode: every volume is walked as the user, so there is nothing to ask for. */}
@@ -216,28 +214,24 @@ export function Header() {
             <SlowMode />
           </Show>
         </div>
+        <VolumeMenu />
       </div>
-      <div class="header-side">
-        <div class="header-volume">
-          <VolumeMenu />
-        </div>
-        {/* The Mapa has no list to filter: the box keeps its place (the header does not jump) but is not there. */}
-        <label class="searchbox" classList={{ away: tab() === "map" }}>
-          <svg class="searchbox-icon" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
-            <circle cx="7" cy="7" r="4.5" />
-            <path d="M10.5 10.5l3 3" />
-          </svg>
-          <input
-            ref={(el) => (ui.searchInput = el)}
-            type="text"
-            spellcheck={false}
-            autocomplete="off"
-            placeholder={tab() === "search" ? t("Buscar en todo el disco") : t("Filtrar esta lista")}
-            value={filter(tab())}
-            onInput={(e) => setFilter(tab(), e.currentTarget.value)}
-          />
-        </label>
-      </div>
+      {/* The Mapa has no list to filter: the box keeps its place (the header does not jump) but is not there. */}
+      <label class="searchbox" classList={{ away: tab() === "map" }}>
+        <svg class="searchbox-icon" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+          <circle cx="7" cy="7" r="4.5" />
+          <path d="M10.5 10.5l3 3" />
+        </svg>
+        <input
+          ref={(el) => (ui.searchInput = el)}
+          type="text"
+          spellcheck={false}
+          autocomplete="off"
+          placeholder={tab() === "search" ? t("Buscar en todo el disco") : t("Filtrar esta lista")}
+          value={filter(tab())}
+          onInput={(e) => setFilter(tab(), e.currentTarget.value)}
+        />
+      </label>
     </section>
   );
 }

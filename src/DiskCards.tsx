@@ -9,8 +9,8 @@ import { headerLetter, setHeaderChoice, setVolumeInfos, statuses, volumeInfos } 
 const VOLUMES_MS = 60_000;
 
 /**
- * A row of the table: the disk, then its total, used, free and percent free side by side like widgets (the
- * columns line up with the other rows), and under the figures a thin bar of what is used.
+ * One disk: its name, then total, used, free and percent free side by side like widgets (each under its label),
+ * and under the figures a thin bar of what is used.
  */
 function Disk(props: { c: DiskCard }) {
   const c = () => props.c;
@@ -35,6 +35,10 @@ function Disk(props: { c: DiskCard }) {
           <span class="disk-label">{c().label || t("Disco local")}</span>
         </Show>
       </span>
+      <span class="disk-cap">{t("Total")}</span>
+      <span class="disk-cap">{t("Usado")}</span>
+      <span class="disk-cap">{t("Libre")}</span>
+      <span class="disk-cap">{t("% libre")}</span>
       <span class="disk-fig">{formatSize(c().capacity)}</span>
       <span class="disk-fig">{formatSize(c().used)}</span>
       <span class="disk-fig">{formatSize(c().free)}</span>
@@ -49,7 +53,7 @@ function Disk(props: { c: DiskCard }) {
   );
 }
 
-/** Every tab's header: «Todos» and every local disk (Drive adds no room of its own), one row each, under one line of labels. */
+/** Under the grid in every tab: «Todos» and every local disk (Drive adds no room of its own), all on one line. */
 export function DiskCards() {
   onMount(() => {
     const timer = setInterval(() => {
@@ -62,14 +66,7 @@ export function DiskCards() {
   });
   return (
     <div class="disks">
-      <div class="disks-head" aria-hidden="true">
-        <span />
-        <span>{t("Total")}</span>
-        <span>{t("Usado")}</span>
-        <span>{t("Libre")}</span>
-        <span>{t("% libre")}</span>
-      </div>
-      {/* By position: the statuses change many times a second while indexing, and the rows stay put. */}
+      {/* By position: the statuses change many times a second while indexing, and the disks stay put. */}
       <Index each={diskCards(volumeInfos(), statuses())}>{(c) => <Disk c={c()} />}</Index>
     </div>
   );

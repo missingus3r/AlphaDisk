@@ -4,6 +4,7 @@ import { anyMarked } from "./store";
 import { markSelected, openSelected, recycleFrom, revealSelected } from "./actions";
 import * as api from "./api";
 import { hasTipo, toggleTipo } from "./categories";
+import { DiskCards } from "./DiskCards";
 import { DrivePicker } from "./DrivePicker";
 import { Grid, type GridData } from "./grid/Grid";
 import { Header } from "./Header";
@@ -233,6 +234,7 @@ export default function App() {
           <Header />
           <Grid data={gridData()} onPick={pick} />
           <Legend data={gridData()} active={isActive} onPick={pick} />
+          <DiskCards />
           <Switch fallback={<div class="tab-body placeholder">{t("Próximamente")}</div>}>
             <Match when={tab() === "search"}>
               <SearchTab />

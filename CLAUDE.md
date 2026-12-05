@@ -5,6 +5,12 @@ Tauri 2 + Rust + SolidJS. Diseño: `docs/es/specs/2026-11-24-alphadisk-design.md
 
 ## Estado
 
+**Después de la 0.2.2 (04/12/2026, sin versión todavía):** el encabezado es una línea (título y ruta · estado
+«Al día» · selector de disco) y debajo el cuadro de búsqueda a todo el ancho. `DiskCards` se mudó de `Header` a
+`App`, debajo de la grilla y la leyenda: todos los discos en una sola línea (`flex-wrap`), cada uno con su nombre,
+las etiquetas Total · Usado · Libre · % libre, las cifras (22 px) y la barra. Las capturas del README siguen con
+el diseño anterior (`scripts/screenshots.mjs` busca Edge o Chrome de Windows).
+
 **Después de la 0.2.1 (27/11/2026, sin versión todavía):** el encabezado es el mismo en las 8 pestañas: `DiskCards`
 pasa a ser una tabla con una fila por disco («Todos» primero si hay más de uno) y las cifras lado a lado como widgets
 (Total · Usado · Libre · % libre, columnas alineadas con `subgrid`, barra fina debajo). Se fue la cifra grande de lo
