@@ -1,0 +1,36 @@
+[package]
+name = "alphadisk-gpui"
+version = "0.2.3"
+description = "AlphaDisk con GPUI: la pantalla de Buscar, para medir contra la versión Tauri"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "alphadisk-gpui"
+path = "src/main.rs"
+
+[dependencies]
+gpui = "=0.2.2"
+env_logger = { version = "0.11", default-features = false, optional = true }
+
+# Same as src-tauri/Cargo.toml, so the sizes compare.
+[features]
+# Logs of gpui/blade to stderr (`RUST_LOG=info`). Off by default: the measured binary has no logger, like the Tauri one.
+debug-log = ["dep:env_logger"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# gpui 0.2.2 pulls xattr 0.2.3 (through zed-async-tar), which no longer builds with the current libc (ENOATTR is
+# gone on Linux). The copy in patches/ only maps it to ENODATA, the same errno.
+[patch.crates-io]
+xattr = { path = "patches/xattr-0.2.3" }
