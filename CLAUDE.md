@@ -109,7 +109,7 @@ selección por lista, volúmenes y progreso). Las tareas 12–17 leen `filter(ta
 Las pestañas con lista de archivos registran `currentRow[tab]` (la fila seleccionada) y pasan `isMarked` a
 `FileList`; Limpieza (tarea 16) manda a la papelera con `recycleItems` de `actions.ts`.
 
-## Rama `gpui` (04–05/12/2026, local, sin subir)
+## Rama `gpui` (04–05/12/2026, en GitHub, sin unir a `main`)
 
 Experimento para medir si GPUI (Zed) gasta menos que Tauri. Diseño y plan: `docs/es/specs/2026-12-04-alphadisk-gpui-*.md`;
 resultados: `docs/es/Verification-gpui.md`. **Nunca sacar versión desde esta rama** (`release.mjs` publica).
