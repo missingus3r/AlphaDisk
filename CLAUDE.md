@@ -113,9 +113,10 @@ Las pestañas con lista de archivos registran `currentRow[tab]` (la fila selecci
 
 Experimento para medir si GPUI (Zed) gasta menos que Tauri. Diseño y plan: `docs/es/specs/2026-12-04-alphadisk-gpui-*.md`;
 resultados: `docs/es/Verification-gpui.md`. **Nunca sacar versión desde esta rama** (`release.mjs` publica).
-**Resultado (05/12):** GPUI usa un 47 % menos de RAM total en reposo (279 contra 529 MB) y un 49 % menos buscando
-(310 contra 606 MB), y menos CPU; el ejecutable es el doble (14,1 contra 6,9 MB) pero sin las 104 bibliotecas de
-WebKitGTK. Cumple el criterio del usuario (≥ 40 % menos de RAM).
+**Resultado (05/12, segunda medición):** GPUI usa un 60 % menos de PSS en reposo y un 54 % menos buscando. Con la
+memoria de GPU, el total es un rango porque WebKit comparte búferes entre sus procesos: −39 a −48 % en reposo (al
+menos −44 % acotando el doble conteo) y −43 a −50 % buscando. Menos CPU; ejecutable el doble (14,2 contra 6,9 MiB),
+pero carga 46 bibliotecas contra 163. Cumple el criterio del usuario (≥ 40 % menos de RAM).
 
 - La lib tiene la feature `tauri-app` (por defecto): sin ella no entra Tauri ni WebKit (`cargo test --no-default-features --lib`).
   `views::top_rows` y `measure` (lectura de `--measure-queries`) quedan fuera de la feature.
