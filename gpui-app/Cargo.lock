@@ -88,6 +88,7 @@ dependencies = [
  "env_logger",
  "gpui",
  "libc",
+ "unicode-segmentation",
 ]
 
 [[package]]

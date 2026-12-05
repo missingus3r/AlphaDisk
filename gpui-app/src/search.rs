@@ -211,6 +211,20 @@ impl SearchState {
         self.query.trim().is_empty()
     }
 
+    /// The largest row loaded: the bars of the rows are proportional to it.
+    pub fn max_alloc(&self) -> u64 {
+        if self.showing_top() {
+            self.top.iter().map(|r| r.alloc).max().unwrap_or(0)
+        } else {
+            self.pages.values().flatten().map(|r| r.alloc).max().unwrap_or(0)
+        }
+    }
+
+    /// False while a new query (not a refresh) is on its way: «Nada coincide» waits for its reply.
+    pub fn settled(&self) -> bool {
+        self.in_flight.is_none() || self.keep
+    }
+
     /// Moves the selection by `delta` rows, inside the list.
     pub fn move_selection(&mut self, delta: isize) {
         let last = self.count().saturating_sub(1) as isize;
@@ -306,6 +320,29 @@ mod tests {
         assert_eq!(s.missing_pages(390, 500), [(7, 2)], "only up to the total");
         s.on_page(6, 2, vec![row("old", 1)]);
         assert!(s.row(400).is_none(), "a page of another search is dropped");
+    }
+
+    #[test]
+    fn max_alloc_is_the_largest_loaded_row() {
+        let mut s = SearchState::default();
+        let t = s.on_query(String::new());
+        s.on_top(seq_of(&t), vec![row("a", 9), row("b", 1)], 0);
+        assert_eq!(s.max_alloc(), 9);
+        let a = s.on_query("x".into());
+        s.on_result(seq_of(&a), page(1, 300, 200), 10);
+        assert_eq!(s.max_alloc(), 199);
+    }
+
+    #[test]
+    fn settled_only_after_a_new_query_replies() {
+        let mut s = SearchState::default();
+        let a = s.on_query("x".into());
+        assert!(!s.settled(), "a new query is on its way");
+        s.on_result(seq_of(&a), page(1, 0, 0), 10);
+        assert!(s.settled());
+        let r = s.on_changed(5000);
+        assert!(matches!(r, Action::Search { .. }));
+        assert!(s.settled(), "a refresh leaves what is on screen");
     }
 
     #[test]

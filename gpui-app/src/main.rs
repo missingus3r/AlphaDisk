@@ -1,25 +1,37 @@
 //! AlphaDisk drawn with GPUI: the Buscar screen over the real engine, to measure against the Tauri app.
 mod bridge;
 mod logic;
+mod measure;
 mod search;
+mod ui;
 
-use gpui::{div, prelude::*, px, rgb, size, App, Application, Bounds, Context, Window, WindowBounds, WindowOptions};
-
-struct Root;
-
-impl Render for Root {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().bg(rgb(0x0e0e10)).text_color(rgb(0xececef)).p(px(28.)).child("Buscar")
-    }
-}
+use gpui::{px, size, App, AppContext, Application, Bounds, WindowBounds, WindowDecorations, WindowOptions};
 
 fn main() {
     #[cfg(feature = "debug-log")]
     env_logger::init();
-    Application::new().run(|cx: &mut App| {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    Application::new().with_assets(ui::icons::Icons).run(move |cx: &mut App| {
+        ui::bind_keys(cx);
+        let (engine, events) = bridge::start(&args);
         let bounds = Bounds::centered(None, size(px(1200.), px(780.)), cx);
-        let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() };
-        cx.open_window(options, |_, cx| cx.new(|_| Root)).expect("open window");
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: None,
+            window_decorations: Some(WindowDecorations::Client),
+            window_min_size: Some(size(px(720.), px(480.))),
+            app_id: Some("alphadisk-gpui".into()),
+            ..Default::default()
+        };
+        let shutdown = engine.clone();
+        cx.open_window(options, |window, cx| cx.new(|cx| ui::AppView::new(engine, events, &args, window, cx))).expect("open window");
+        // The window is gone: save the indexes before the process ends (as the Tauri app on ExitRequested).
+        cx.on_window_closed(|cx| cx.quit()).detach();
+        cx.on_app_quit(move |_| {
+            let e = shutdown.clone();
+            async move { e.shutdown() }
+        })
+        .detach();
         cx.activate(true);
     });
 }

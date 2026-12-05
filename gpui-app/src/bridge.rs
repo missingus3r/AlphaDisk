@@ -7,10 +7,11 @@ use alphadisk_lib::paths;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// What the window hears from the engine. A change or a reset of any disk refreshes Buscar (it searches them all).
 pub enum Event {
     Progress(VolumeStatus),
-    Changed(String),
-    Reset(String),
+    Changed,
+    Reset,
 }
 
 /// The engine's `Sink`: every event goes to the window's channel (a closed window just drops them).
@@ -20,11 +21,11 @@ impl Sink for ChannelSink {
     fn progress(&self, s: &VolumeStatus) {
         let _ = self.0.try_send(Event::Progress(s.clone()));
     }
-    fn changed(&self, letter: &str) {
-        let _ = self.0.try_send(Event::Changed(letter.to_string()));
+    fn changed(&self, _letter: &str) {
+        let _ = self.0.try_send(Event::Changed);
     }
-    fn reset(&self, letter: &str) {
-        let _ = self.0.try_send(Event::Reset(letter.to_string()));
+    fn reset(&self, _letter: &str) {
+        let _ = self.0.try_send(Event::Reset);
     }
 }
 

@@ -14,6 +14,7 @@ gpui = "=0.2.2"
 alphadisk = { path = "../src-tauri", default-features = false }
 libc = "0.2"
 async-channel = "2"
+unicode-segmentation = "1"
 env_logger = { version = "0.11", default-features = false, optional = true }
 
 # Same as src-tauri/Cargo.toml, so the sizes compare.
