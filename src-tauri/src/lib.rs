@@ -130,6 +130,7 @@ pub fn run() {
             commands::open_apps_settings,
             commands::set_marked,
             commands::measure_queries,
+            commands::measure_typed,
             updates::update_status,
             updates::update_retry,
             updates::update_open_log

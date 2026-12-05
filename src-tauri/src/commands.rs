@@ -65,6 +65,13 @@ pub fn measure_queries() -> Option<Vec<String>> {
     crate::measure::queries_for(&args)
 }
 
+/// `--measure-queries`: the window typed `q` into the box (see `measure::note_typed`).
+#[tauri::command]
+pub fn measure_typed(q: String) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    crate::measure::note_typed(&args, &q);
+}
+
 /// The window has something marked in any tab (`any`) or nothing: an index is never compacted while it does.
 #[tauri::command]
 pub fn set_marked(engine: State<'_, Arc<Engine>>, any: bool) {

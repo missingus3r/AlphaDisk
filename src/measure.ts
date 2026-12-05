@@ -16,6 +16,7 @@ export async function runMeasureQueries(): Promise<void> {
     if (ready && queries.length > 0) {
       for (const q of [...queries, ""]) {
         setFilter("search", q);
+        if (q) await api.measureTyped(q).catch(() => {});
         await sleep(EVERY_MS);
       }
       return;

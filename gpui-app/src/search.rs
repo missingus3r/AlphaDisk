@@ -33,6 +33,8 @@ pub struct SearchState {
     /// Pages of the search on screen, by page number.
     pages: BTreeMap<usize, Vec<EntryRow>>,
     loading: HashSet<usize>,
+    /// Pages kept from before a refresh: they stay on screen (no blank rows) until they reload under the new search.
+    stale: HashSet<usize>,
     /// The largest files, shown while the box is empty.
     top: Vec<EntryRow>,
     pub selected: usize,
@@ -55,6 +57,7 @@ impl Default for SearchState {
             total: 0,
             pages: BTreeMap::new(),
             loading: HashSet::new(),
+            stale: HashSet::new(),
             top: Vec::new(),
             selected: 0,
             in_flight: None,
@@ -129,7 +132,14 @@ impl SearchState {
         if seq == self.seq && !self.showing_top() {
             self.gen = page.gen;
             self.total = page.total;
-            self.pages.clear();
+            // A refresh of the same query keeps the other pages on screen and reloads them; anything else starts over.
+            let total = page.total as usize;
+            if self.keep {
+                self.pages.retain(|&p, _| p != 0 && p * PAGE < total);
+            } else {
+                self.pages.clear();
+            }
+            self.stale = self.pages.keys().copied().collect();
             self.loading.clear();
             if !page.rows.is_empty() {
                 self.pages.insert(0, page.rows);
@@ -151,6 +161,7 @@ impl SearchState {
             self.gen = 0;
             self.total = 0;
             self.pages.clear();
+            self.stale.clear();
             self.loading.clear();
             self.top = rows;
             self.place_selection();
@@ -159,15 +170,16 @@ impl SearchState {
     }
 
     /// Page `p` of the engine search `gen` (only kept if that search is still on screen).
-    pub fn on_page(&mut self, gen: u64, p: usize, rows: Vec<EntryRow>) {
-        if gen != self.gen {
-            return;
+    pub fn on_page(&mut self, gen: u64, p: usize, rows: Vec<EntryRow>) -> bool {
+        // Empty: a newer search took over in the engine. The page stays on its way (not asked again in a loop);
+        // that search's reply clears it.
+        if gen != self.gen || rows.is_empty() {
+            return false;
         }
         self.loading.remove(&p);
-        // Empty: a newer search took over in the engine; its reply resets everything.
-        if !rows.is_empty() {
-            self.pages.insert(p, rows);
-        }
+        self.stale.remove(&p);
+        self.pages.insert(p, rows);
+        true
     }
 
     /// Pages the list needs for rows `from..to` that are neither here nor on their way, marked as on their way.
@@ -180,7 +192,7 @@ impl SearchState {
         let mut out = Vec::new();
         let mut p = from / PAGE;
         while p * PAGE < end {
-            if !self.pages.contains_key(&p) && self.loading.insert(p) {
+            if (!self.pages.contains_key(&p) || self.stale.contains(&p)) && self.loading.insert(p) {
                 out.push((self.gen, p));
             }
             p += 1;
@@ -315,10 +327,10 @@ mod tests {
         s.on_result(seq_of(&a), page(7, 450, 200), 0);
         assert_eq!(s.missing_pages(150, 260), [(7, 1)]);
         assert!(s.missing_pages(150, 260).is_empty(), "already on its way");
-        s.on_page(7, 1, (0..200).map(|i| row("p1", i)).collect());
+        assert!(s.on_page(7, 1, (0..200).map(|i| row("p1", i)).collect()));
         assert_eq!(s.row(250).map(|r| r.name.as_str()), Some("p1"));
         assert_eq!(s.missing_pages(390, 500), [(7, 2)], "only up to the total");
-        s.on_page(6, 2, vec![row("old", 1)]);
+        assert!(!s.on_page(6, 2, vec![row("old", 1)]));
         assert!(s.row(400).is_none(), "a page of another search is dropped");
     }
 
@@ -343,6 +355,43 @@ mod tests {
         let r = s.on_changed(5000);
         assert!(matches!(r, Action::Search { .. }));
         assert!(s.settled(), "a refresh leaves what is on screen");
+    }
+
+    #[test]
+    fn a_refresh_keeps_the_scrolled_pages_until_they_reload() {
+        let mut s = SearchState::default();
+        let a = s.on_query("x".into());
+        s.on_result(seq_of(&a), page(7, 450, 200), 0);
+        assert_eq!(s.missing_pages(150, 260), [(7, 1)]);
+        assert!(s.on_page(7, 1, (0..200).map(|i| row("old", i)).collect()));
+        let r = s.on_changed(5000);
+        s.on_result(seq_of(&r), page(8, 450, 200), 5100);
+        assert_eq!(s.row(250).map(|r| r.name.as_str()), Some("old"), "no blank rows while the page reloads");
+        assert_eq!(s.missing_pages(150, 260), [(8, 1)], "asked again under the new search");
+        assert!(s.on_page(8, 1, (0..200).map(|i| row("new", i)).collect()));
+        assert_eq!(s.row(250).map(|r| r.name.as_str()), Some("new"));
+    }
+
+    #[test]
+    fn a_new_query_drops_the_old_pages() {
+        let mut s = SearchState::default();
+        let a = s.on_query("x".into());
+        s.on_result(seq_of(&a), page(7, 450, 200), 0);
+        s.missing_pages(150, 260);
+        s.on_page(7, 1, (0..200).map(|i| row("old", i)).collect());
+        let b = s.on_query("xy".into());
+        s.on_result(seq_of(&b), page(8, 450, 200), 10);
+        assert!(s.row(250).is_none(), "another query: the old rows mean nothing");
+    }
+
+    #[test]
+    fn an_empty_page_reply_is_not_asked_again() {
+        let mut s = SearchState::default();
+        let a = s.on_query("x".into());
+        s.on_result(seq_of(&a), page(7, 450, 200), 0);
+        assert_eq!(s.missing_pages(150, 260), [(7, 1)]);
+        assert!(!s.on_page(7, 1, vec![]), "nothing to show: no repaint");
+        assert!(s.missing_pages(150, 260).is_empty(), "a newer search is on its way: its reply asks again");
     }
 
     #[test]

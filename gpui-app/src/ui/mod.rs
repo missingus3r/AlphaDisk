@@ -104,15 +104,19 @@ impl AppView {
 
         // Measurement only: type the queries of the file once it exists and a disk is indexed.
         if let Some(path) = alphadisk_lib::elevation::arg_value(args, crate::measure::ARG).map(std::path::PathBuf::from) {
+            let args = args.to_vec();
             tasks.push(cx.spawn(async move |this, cx| {
                 let queries = loop {
                     cx.background_executor().timer(crate::measure::POLL).await;
                     let ready = this.read_with(cx, |v, _| v.statuses.values().any(|s| s.phase == Phase::Ready)).unwrap_or(false);
-                    if let Some(q) = ready.then(|| crate::measure::read_queries(&path)).flatten() {
+                    if let Some(q) = ready.then(|| crate::measure::queries_to_type(&path)).flatten() {
                         break q;
                     }
                 };
                 for q in queries.into_iter().chain(std::iter::once(String::new())) {
+                    if !q.is_empty() {
+                        crate::measure::note_typed(&args, &q);
+                    }
                     if this.update(cx, |v, cx| v.set_query(q, cx)).is_err() {
                         return;
                     }
@@ -225,8 +229,9 @@ impl AppView {
             cx.spawn(async move |this, cx| {
                 let rows = cx.background_executor().spawn(async move { engine.page(gen, p * crate::search::PAGE, crate::search::PAGE) }).await;
                 let _ = this.update(cx, |v, cx| {
-                    v.search.on_page(gen, p, rows);
-                    cx.notify();
+                    if v.search.on_page(gen, p, rows) {
+                        cx.notify();
+                    }
                 });
             })
             .detach();

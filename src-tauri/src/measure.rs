@@ -17,6 +17,16 @@ pub fn queries_for(args: &[String]) -> Option<Vec<String>> {
     Some(read_queries(Path::new(&path)).unwrap_or_default())
 }
 
+/// Notes that `q` was typed into the box: one line in `<file>.typed`, so the script can check every query of the
+/// search phase really ran. Without the argument it does nothing.
+pub fn note_typed(args: &[String], q: &str) {
+    use std::io::Write;
+    let Some(path) = crate::elevation::arg_value(args, ARG) else { return };
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(format!("{path}.typed")) {
+        let _ = writeln!(f, "{q}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -39,5 +49,16 @@ mod tests {
         assert_eq!(queries_for(&args), Some(vec![]), "the file is not there yet: keep asking");
         std::fs::write(&f, "x\n").unwrap();
         assert_eq!(queries_for(&args), Some(vec!["x".to_string()]));
+    }
+
+    #[test]
+    fn typed_queries_are_noted_next_to_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("q.txt");
+        let args = vec![ARG.to_string(), f.to_string_lossy().into_owned()];
+        note_typed(&args, "a");
+        note_typed(&args, "tipo:video");
+        note_typed(&[], "ignored");
+        assert_eq!(std::fs::read_to_string(dir.path().join("q.txt.typed")).unwrap(), "a\ntipo:video\n");
     }
 }

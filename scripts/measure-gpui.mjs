@@ -12,11 +12,11 @@
 // The installed 0.2.3 is measured at rest only (it has no --measure-queries): the control that the feature split did
 // not change the Tauri app. Results: /tmp/alphadisk-measure/results.json and a Markdown table on stdout.
 import { spawn, execFileSync } from "node:child_process";
-import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { cpuTicks, gpuKb, killTree, median, processTree, pssKb, rssKb, summarize } from "./measure-lib.mjs";
+import { cpuTicks, gpuMem, killTree, mappedLibs, median, processTree, pssKb, rssKb, startTime, summarize } from "./measure-lib.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const OUT = "/tmp/alphadisk-measure";
@@ -66,9 +66,10 @@ function freshData(name) {
 }
 
 /** Every volume of the settings walked (the bench gets an `index <vol> walk` line per volume). */
-async function waitWalked(bench, volumes) {
+async function waitWalked(bench, volumes, exited) {
   const until = Date.now() + READY_TIMEOUT_S * 1000;
   while (Date.now() < until) {
+    if (exited()) throw new Error("la app se cerró antes de terminar de indexar");
     const text = existsSync(bench) ? readFileSync(bench, "utf8") : "";
     const done = volumes.filter((v) => text.includes(`"event":"index ${v} walk"`) || text.includes(`"event":"index ${v} mft"`));
     if (done.length === volumes.length) return;
@@ -77,30 +78,36 @@ async function waitWalked(bench, volumes) {
   throw new Error(`los volúmenes no terminaron de indexarse en ${READY_TIMEOUT_S} s`);
 }
 
-function sample(pid, t0) {
+/**
+ * One sample of the whole tree. `known` keeps every process seen in it (pid → start time), so the end can kill the
+ * ones a dead parent left behind; `libs` gathers the shared libraries they have mapped.
+ */
+function sample(pid, t0, known, libs) {
   const tree = processTree(pid);
   const seen = new Set();
-  let pss = 0;
-  let rss = 0;
-  let gpu = 0;
-  let ticks = 0;
+  const s = { t: Date.now() - t0, pss: 0, rss: 0, gpu: 0, gpuShared: 0, gpuResident: 0, ticks: 0, procs: tree.length };
   for (const p of tree) {
-    pss += pssKb(p);
-    rss += rssKb(p);
-    gpu += gpuKb(p, "/proc", seen);
-    ticks += cpuTicks(p);
+    if (!known.has(p)) known.set(p, startTime(p));
+    s.pss += pssKb(p);
+    s.rss += rssKb(p);
+    const g = gpuMem(p, "/proc", seen);
+    s.gpu += g.total;
+    s.gpuShared += g.shared;
+    s.gpuResident += g.resident;
+    s.ticks += cpuTicks(p);
+    if (libs) for (const l of mappedLibs(p)) libs.add(l);
   }
-  return { t: Date.now() - t0, pss, rss, gpu, ticks, procs: tree.length };
+  return s;
 }
 
-async function phase(pid, t0, seconds) {
+async function phase(pid, t0, seconds, known, libs) {
   const samples = [];
   const end = Date.now() + seconds * 1000;
   while (Date.now() < end) {
-    samples.push(sample(pid, t0));
+    samples.push(sample(pid, t0, known, libs));
     await sleep(1000);
   }
-  samples.push(sample(pid, t0));
+  samples.push(sample(pid, t0, known, libs));
   return { ...summarize(samples, CLK_TCK), procs: Math.max(...samples.map((s) => s.procs)) };
 }
 
@@ -118,20 +125,28 @@ async function measure(app, run) {
   let exited = false;
   child.on("exit", () => (exited = true));
   const t0 = Date.now();
+  const known = new Map();
+  const libs = new Set();
   try {
-    await waitWalked(bench, settings.volumes);
+    await waitWalked(bench, settings.volumes, () => exited);
     await sleep(SETTLE_S * 1000);
     if (exited) throw new Error("la app se cerró sola");
     log(`${name}: reposo ${REST_S} s`);
-    const result = { app: app.id, run, rest: await phase(child.pid, t0, REST_S) };
+    const result = { app: app.id, run, rest: await phase(child.pid, t0, REST_S, known, libs) };
+    result.libs = [...libs].sort();
     if (app.search) {
       const queries = readFileSync(QUERIES, "utf8").split("\n").filter((l) => l.trim());
       log(`${name}: ${queries.length} búsquedas`);
-      writeFileSync(qfile, queries.join("\n") + "\n");
+      // Whole or nothing: the app never reads a half-written file.
+      writeFileSync(qfile + ".tmp", queries.join("\n") + "\n");
+      renameSync(qfile + ".tmp", qfile);
       // Each query 2 s, then the box is emptied (2 s more), plus the poll of the file.
-      result.search = await phase(child.pid, t0, queries.length * 2 + 3);
+      result.search = await phase(child.pid, t0, queries.length * 2 + 3, known);
+      // Every query must have been typed, or the search phase measured an idle app.
+      const typed = existsSync(qfile + ".typed") ? readFileSync(qfile + ".typed", "utf8").split("\n").filter(Boolean).length : 0;
+      if (typed !== queries.length) throw new Error(`la app escribió ${typed} de ${queries.length} búsquedas`);
       log(`${name}: después ${AFTER_S} s`);
-      result.after = await phase(child.pid, t0, AFTER_S);
+      result.after = await phase(child.pid, t0, AFTER_S, known);
     }
     if (exited) throw new Error("la app se cerró durante la medición");
     return result;
@@ -139,33 +154,37 @@ async function measure(app, run) {
     log(`${name}: FALLÓ: ${e.message}`);
     return { app: app.id, run, failed: e.message };
   } finally {
-    await killTree(child.pid);
+    await killTree(child.pid, 5000, known);
   }
 }
 
-/** The binary and the shared libraries one app loads and the other does not (`ldd`), in bytes. */
-function sizes() {
-  const libs = (bin) => {
-    const out = execFileSync("ldd", [bin], { encoding: "utf8" });
-    const map = new Map();
-    for (const m of out.matchAll(/^\s*(\S+) => (\/\S+)/gm)) map.set(m[1], realpathSync(m[2]));
-    return map;
-  };
-  const [t, g] = [libs(APPS[0].bin), libs(APPS[1].bin)];
-  const own = (a, b) => [...a].filter(([name]) => !b.has(name)).map(([name, path]) => ({ name, bytes: statSync(path).size }));
+/**
+ * The binary and the shared libraries one app had mapped (its whole tree, during the rest phase; also what it loaded
+ * at run time, like the Vulkan or GL drivers) and the other did not, in bytes.
+ */
+function sizes(results) {
+  const libsOf = (id) => new Set(results.find((r) => r.app === id && r.libs)?.libs ?? []);
+  const [t, g] = [libsOf("tauri"), libsOf("gpui")];
+  const own = (a, b) => [...a].filter((l) => !b.has(l)).map((l) => ({ name: l.split("/").pop(), bytes: existsSync(l) ? statSync(l).size : 0 }));
   const sum = (xs) => xs.reduce((s, x) => s + x.bytes, 0);
-  const tOwn = own(t, g);
-  const gOwn = own(g, t);
-  return {
-    tauri: { binary: statSync(APPS[0].bin).size, libs: t.size, ownLibs: tOwn.length, ownLibBytes: sum(tOwn), biggest: tOwn.sort((a, b) => b.bytes - a.bytes).slice(0, 8) },
-    gpui: { binary: statSync(APPS[1].bin).size, libs: g.size, ownLibs: gOwn.length, ownLibBytes: sum(gOwn), biggest: gOwn.sort((a, b) => b.bytes - a.bytes).slice(0, 8) },
-  };
+  const describe = (bin, all, mine) => ({
+    binary: statSync(bin).size,
+    libs: all.size,
+    libBytes: sum([...all].map((l) => ({ bytes: existsSync(l) ? statSync(l).size : 0 }))),
+    ownLibs: mine.length,
+    ownLibBytes: sum(mine),
+    biggest: mine.sort((a, b) => b.bytes - a.bytes).slice(0, 8),
+  });
+  return { tauri: describe(APPS[0].bin, t, own(t, g)), gpui: describe(APPS[1].bin, g, own(g, t)) };
 }
 
-const mb = (kb) => (kb / 1024).toFixed(1);
+const mb = (kb) => (kb / 1024).toFixed(1); // MiB
 
 function table(results) {
-  const lines = ["| App | Fase | Total (PSS+GPU) MB | PSS MB | GPU MB | RSS MB | CPU % | Procesos |", "|---|---|---|---|---|---|---|---|"];
+  const lines = [
+    "| App | Fase | PSS + GPU propia MB | PSS + GPU total MB | PSS MB | GPU total MB | GPU propia MB | GPU residente MB | CPU % | Procesos |",
+    "|---|---|---|---|---|---|---|---|---|---|",
+  ];
   for (const app of APPS) {
     for (const ph of ["rest", "search", "after"]) {
       const rs = results.filter((r) => r.app === app.id && r[ph]).map((r) => r[ph]);
@@ -174,7 +193,9 @@ function table(results) {
         const xs = rs.map((r) => r[key]);
         return `${fmt(median(xs))} (${fmt(Math.min(...xs))}–${fmt(Math.max(...xs))})`;
       };
-      lines.push(`| ${app.label} | ${{ rest: "reposo", search: "buscando", after: "después" }[ph]} | ${f("total", mb)} | ${f("pss", mb)} | ${f("gpu", mb)} | ${f("rss", mb)} | ${f("cpuPct", (x) => x.toFixed(1))} | ${Math.max(...rs.map((r) => r.procs))} |`);
+      lines.push(
+        `| ${app.label} | ${{ rest: "reposo", search: "buscando", after: "después" }[ph]} | ${f("totalLow", mb)} | ${f("total", mb)} | ${f("pss", mb)} | ${f("gpu", mb)} | ${f("gpuPrivate", mb)} | ${f("gpuResident", mb)} | ${f("cpuPct", (x) => x.toFixed(1))} | ${Math.max(...rs.map((r) => r.procs))} |`,
+      );
     }
   }
   return lines.join("\n");
@@ -191,11 +212,13 @@ for (let run = 1; run <= RUNS; run++) {
     writeFileSync(join(OUT, "results.json"), JSON.stringify({ results }, null, 2));
   }
 }
-const sz = sizes();
+const sz = sizes(results);
 writeFileSync(join(OUT, "results.json"), JSON.stringify({ results, sizes: sz, clkTck: CLK_TCK, runs: RUNS }, null, 2));
 console.log(table(results));
 console.log();
-console.log(`Ejecutable: Tauri ${(sz.tauri.binary / 1048576).toFixed(1)} MB, GPUI ${(sz.gpui.binary / 1048576).toFixed(1)} MB.`);
-console.log(`Bibliotecas que solo carga Tauri: ${sz.tauri.ownLibs} (${(sz.tauri.ownLibBytes / 1048576).toFixed(1)} MB); solo GPUI: ${sz.gpui.ownLibs} (${(sz.gpui.ownLibBytes / 1048576).toFixed(1)} MB).`);
+const mib = (b) => (b / 1048576).toFixed(1);
+console.log(`Ejecutable: Tauri ${mib(sz.tauri.binary)} MiB, GPUI ${mib(sz.gpui.binary)} MiB.`);
+console.log(`Bibliotecas cargadas: Tauri ${sz.tauri.libs} (${mib(sz.tauri.libBytes)} MiB), GPUI ${sz.gpui.libs} (${mib(sz.gpui.libBytes)} MiB).`);
+console.log(`Solo Tauri: ${sz.tauri.ownLibs} (${mib(sz.tauri.ownLibBytes)} MiB); solo GPUI: ${sz.gpui.ownLibs} (${mib(sz.gpui.ownLibBytes)} MiB): ${sz.gpui.biggest.map((l) => l.name).join(", ")}.`);
 const failed = results.filter((r) => r.failed);
 if (failed.length) console.log(`Corridas fallidas: ${failed.map((r) => `${r.app}-${r.run} (${r.failed})`).join(", ")}`);
