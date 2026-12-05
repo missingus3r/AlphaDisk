@@ -52,7 +52,7 @@ Node 22 para el script, vitest/`node --test` para pruebas de JS.
 
 ---
 
-### Tarea 1: Ventana GPUI que abre en esta PC (hito de viabilidad)
+### Task 1: Ventana GPUI que abre en esta PC (hito de viabilidad)
 
 **Archivos:**
 - Crear: `scripts/linux-gpui-deps.sh` (sudo, se lanza en Ptyxis)
@@ -81,7 +81,7 @@ Node 22 para el script, vitest/`node --test` para pruebas de JS.
   out.png`. Si GPUI no usa X11 ahí, otra receta que funcione; anotarla.
 - [ ] **Paso 5:** commit «Ventana GPUI mínima para AlphaDisk».
 
-### Tarea 2: La lib sin Tauri (feature `tauri-app`)
+### Task 2: La lib sin Tauri (feature `tauri-app`)
 
 **Archivos:**
 - Modificar: `src-tauri/Cargo.toml` (`tauri` y `tauri-build` opcionales; `[features] default = ["tauri-app"]`,
@@ -111,7 +111,7 @@ Node 22 para el script, vitest/`node --test` para pruebas de JS.
   - en la raíz, `npx tauri build --no-bundle` → compila `src-tauri/target/release/alphadisk`.
 - [ ] **Paso 4:** commit «La lib de AlphaDisk compila sin Tauri (feature tauri-app)».
 
-### Tarea 3: Lógica pura de Buscar en Rust
+### Task 3: Lógica pura de Buscar en Rust
 
 **Archivos:**
 - Crear: `gpui-app/src/logic/{mod.rs,format.rs,cells.rs,disks.rs,tipo.rs,cats.rs}` (con `#[cfg(test)]` adentro)
@@ -140,7 +140,7 @@ Node 22 para el script, vitest/`node --test` para pruebas de JS.
 - [ ] **Paso 4:** `cargo test` → pasan.
 - [ ] **Paso 5:** commit «Lógica de Buscar en Rust para la versión GPUI».
 
-### Tarea 4: Estado de Buscar y puente con el motor
+### Task 4: Estado de Buscar y puente con el motor
 
 **Archivos:**
 - Crear: `gpui-app/src/search.rs` (estado y reglas de refresco, sin GPUI: probable con tests)
@@ -176,7 +176,7 @@ Node 22 para el script, vitest/`node --test` para pruebas de JS.
   `eprintln!` después.
 - [ ] **Paso 5:** commit «Estado de Buscar y puente con el motor (GPUI)».
 
-### Tarea 5: La pantalla
+### Task 5: La pantalla
 
 **Archivos:**
 - Crear: `gpui-app/src/ui/{mod.rs,theme.rs,titlebar.rs,header.rs,input.rs,grid.rs,legend.rs,disks.rs,list.rs,footer.rs}`
@@ -205,7 +205,7 @@ Node 22 para el script, vitest/`node --test` para pruebas de JS.
 - [ ] **Paso 3:** `cargo test` pasa; `cargo build --release` sin warnings nuevos.
 - [ ] **Paso 4:** commit «Pantalla de Buscar en GPUI».
 
-### Tarea 6: Búsquedas de medición y el script
+### Task 6: Búsquedas de medición y el script
 
 **Archivos:**
 - Modificar: `src-tauri/src/commands.rs` (comando `measure_queries() -> Option<Vec<String>>`, detrás de la feature;
@@ -247,7 +247,7 @@ Node 22 para el script, vitest/`node --test` para pruebas de JS.
   filas y sin procesos sueltos después (`pgrep -f alphadisk` vacío).
 - [ ] **Paso 5:** commit «Script para medir AlphaDisk Tauri contra GPUI».
 
-### Tarea 7: Medir e informar
+### Task 7: Medir e informar
 
 **Archivos:**
 - Crear: `docs/es/Verification-gpui.md`
