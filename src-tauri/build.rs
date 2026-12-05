@@ -19,6 +19,13 @@ fn build_info() {
 
 fn main() {
     build_info();
+    #[cfg(feature = "tauri-app")]
+    tauri_resources();
+}
+
+/// The Tauri app's resources and its Windows manifest (only with the `tauri-app` feature).
+#[cfg(feature = "tauri-app")]
+fn tauri_resources() {
     // The Windows manifest (common controls v6) is embedded by the linker and not by the tauri-build
     // resource: that way the test binaries have it too. Without it they don't start
     // (STATUS_ENTRYPOINT_NOT_FOUND: TaskDialogIndirect only exists in controls v6).

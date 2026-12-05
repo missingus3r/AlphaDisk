@@ -1118,7 +1118,7 @@ impl Engine {
     }
 
     /// Tests: replaces the volume's index with a new full pass, right now.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "tauri-app"))]
     pub(crate) fn rescan_for_test(&self, letter: &str) {
         let v = self.find_active(letter).expect("an active volume");
         let idx = scan_walk(&v.root, &v.root_name, alloc_unit(cluster_size(&v.root), v.cloud), false, v.cloud, &|_| {}, &AtomicBool::new(false)).expect("a pass");

@@ -3,10 +3,11 @@ use crate::elevation::{self, Relaunch};
 use crate::engine::{system_clock, Engine, Sink};
 use crate::query::parse;
 use crate::index::EntryId;
-use crate::tabs::{apps, folders, large, treemap, CleanupRow, large::page_of, projects, types::CatTotal, FolderPage, HeavyRow, LargePage, MapPage, ProjectRow, Stamp, TabCache, FOLDER_ROWS, MAX_MAP_NODES};
+use crate::tabs::{apps, folders, treemap, CleanupRow, large::page_of, projects, types::CatTotal, FolderPage, HeavyRow, LargePage, MapPage, ProjectRow, Stamp, TabCache, FOLDER_ROWS, MAX_MAP_NODES};
 use crate::model::{AppStatus, EntryRow, SearchPage, SortKey, VolumeInfo, VolumeStatus};
 use crate::protected::{blocked_reason, ProtectedEnv};
 use crate::shell::{self, RecycleReport};
+use crate::views::top_rows;
 use std::sync::Arc;
 #[cfg(windows)]
 use tauri::Manager;
@@ -121,10 +122,6 @@ pub(crate) fn large_page(e: &Engine, cache: &TabCache, letter: &str, filter: &st
 #[tauri::command]
 pub async fn top_files(engine: State<'_, Arc<Engine>>, letter: String, limit: usize) -> Result<Vec<EntryRow>, String> {
     blocking(&engine, move |e| top_rows(&e, &letter, limit)).await
-}
-
-pub(crate) fn top_rows(e: &Engine, letter: &str, limit: usize) -> Vec<EntryRow> {
-    e.with_index_rows(letter, |idx, _, rows| rows(&large::top_files(idx, limit.min(1000)))).unwrap_or_default()
 }
 
 /// «Carpetas»: folder `id` of `letter` with its children that match `filter`, largest first. `id` counts only

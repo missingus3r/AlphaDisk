@@ -1,4 +1,5 @@
 pub mod categories;
+#[cfg(feature = "tauri-app")]
 pub mod commands;
 pub mod elevation;
 pub mod engine;
@@ -18,20 +19,30 @@ pub mod shell;
 #[cfg_attr(not(windows), path = "single_instance_linux.rs")]
 pub mod single_instance;
 pub mod tabs;
+// Without the Tauri app only its pure helpers are left (and nothing calls the ones that run node).
+#[cfg_attr(not(feature = "tauri-app"), allow(dead_code))]
 pub mod updates;
+pub mod views;
 #[cfg_attr(not(windows), path = "volumes_linux.rs")]
 pub mod volumes;
 
+// Everything below is the Tauri app (window, commands and the engine behind them).
+#[cfg(feature = "tauri-app")]
 use elevation::Relaunch;
+#[cfg(feature = "tauri-app")]
 use std::path::{Path, PathBuf};
+#[cfg(feature = "tauri-app")]
 use std::sync::Arc;
+#[cfg(feature = "tauri-app")]
 use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
 
+#[cfg(feature = "tauri-app")]
 /// `--bench <file>`, else `ALPHADISK_BENCH`: where the engine appends its timing lines.
 fn bench_path(args: &[String], env: Option<String>) -> Option<PathBuf> {
     elevation::arg_value(args, elevation::BENCH_ARG).or(env).filter(|p| !p.is_empty()).map(PathBuf::from)
 }
 
+#[cfg(feature = "tauri-app")]
 /// Development flags on an elevated release copy: a remote debugging port would let any program drive the
 /// admin window (and recycle with admin rights), and the bench log would append to any file as admin. There
 /// CDP is ignored and the bench log is kept only inside the data folder. Debug builds and copies without
@@ -52,6 +63,7 @@ fn dev_flags(cdp: Option<u16>, bench: Option<PathBuf>, elevated: bool, release: 
     (None, bench.filter(|b| inside(b)))
 }
 
+#[cfg(feature = "tauri-app")]
 pub fn run() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let elevated = elevation::is_elevated();
@@ -165,7 +177,7 @@ pub fn run() {
         });
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tauri-app"))]
 mod tests {
     use super::*;
 

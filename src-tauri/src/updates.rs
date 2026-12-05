@@ -14,11 +14,14 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "tauri-app")]
 use std::time::Duration;
+#[cfg(feature = "tauri-app")]
 use tauri::AppHandle;
 
 const APP_ID: &str = "alphadisk";
 /// The check waits a moment so it never competes with the window opening (and the first index load).
+#[cfg(feature = "tauri-app")]
 const START_DELAY: Duration = Duration::from_secs(5);
 
 /// The per-computer folder of app-versions; `get` reads an environment variable.
@@ -134,6 +137,7 @@ fn run_script(repo: &Path, script: &str, args: Vec<String>) -> Result<(), String
 
 /// Once per process, from `setup`: a few seconds later, asks app-versions whether to update.
 /// Without app-versions on this computer (or without node), nothing happens and nothing is shown.
+#[cfg(feature = "tauri-app")]
 pub fn start(app: AppHandle) {
     if !should_check(cfg!(debug_assertions), std::env::var_os("APP_VERSIONS_HOME").is_some()) {
         return;
@@ -148,12 +152,14 @@ pub fn start(app: AppHandle) {
     });
 }
 
+#[cfg(feature = "tauri-app")]
 #[tauri::command]
 pub fn update_status() -> Option<serde_json::Value> {
     home_dir().and_then(|h| read_status(&h))
 }
 
 /// «Reintentar»: runs update.mjs again for the version in the status.
+#[cfg(feature = "tauri-app")]
 #[tauri::command]
 pub async fn update_retry() -> Result<(), String> {
     let home = home_dir().ok_or("No hay carpeta de app-versions")?;
@@ -163,6 +169,7 @@ pub async fn update_retry() -> Result<(), String> {
 }
 
 /// «Ver registro»: opens the log of the last update, never elevated.
+#[cfg(feature = "tauri-app")]
 #[tauri::command]
 pub async fn update_open_log() -> Result<(), String> {
     let log = update_status().and_then(|s| s["log"].as_str().map(str::to_string)).ok_or("No hay registro")?;
