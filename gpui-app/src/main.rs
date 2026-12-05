@@ -1,5 +1,7 @@
 //! AlphaDisk drawn with GPUI: the Buscar screen over the real engine, to measure against the Tauri app.
+mod bridge;
 mod logic;
+mod search;
 
 use gpui::{div, prelude::*, px, rgb, size, App, Application, Bounds, Context, Window, WindowBounds, WindowOptions};
 

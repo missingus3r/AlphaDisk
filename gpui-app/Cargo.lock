@@ -84,6 +84,7 @@ name = "alphadisk-gpui"
 version = "0.2.3"
 dependencies = [
  "alphadisk",
+ "async-channel 2.5.0",
  "env_logger",
  "gpui",
  "libc",
