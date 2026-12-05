@@ -109,6 +109,24 @@ selección por lista, volúmenes y progreso). Las tareas 12–17 leen `filter(ta
 Las pestañas con lista de archivos registran `currentRow[tab]` (la fila seleccionada) y pasan `isMarked` a
 `FileList`; Limpieza (tarea 16) manda a la papelera con `recycleItems` de `actions.ts`.
 
+## Rama `gpui` (04–05/12/2026, local, sin subir)
+
+Experimento para medir si GPUI (Zed) gasta menos que Tauri. Diseño y plan: `docs/es/specs/2026-12-04-alphadisk-gpui-*.md`;
+resultados: `docs/es/Verification-gpui.md`. **Nunca sacar versión desde esta rama** (`release.mjs` publica).
+**Resultado (05/12):** GPUI usa un 47 % menos de RAM total en reposo (279 contra 529 MB) y un 49 % menos buscando
+(310 contra 606 MB), y menos CPU; el ejecutable es el doble (14,1 contra 6,9 MB) pero sin las 104 bibliotecas de
+WebKitGTK. Cumple el criterio del usuario (≥ 40 % menos de RAM).
+
+- La lib tiene la feature `tauri-app` (por defecto): sin ella no entra Tauri ni WebKit (`cargo test --no-default-features --lib`).
+  `views::top_rows` y `measure` (lectura de `--measure-queries`) quedan fuera de la feature.
+- `gpui-app/`: binario `alphadisk-gpui` (solo la pestaña Buscar), `gpui` 0.2.2 de crates.io con un parche a `xattr`
+  (ver `gpui-app/README.md`). Paquetes del sistema: `scripts/linux-gpui-deps.sh` (sudo, en una ventana de Ptyxis).
+  Fuente Noto Sans: gpui 0.2.2 no aplica los pesos de las fuentes variables (Ubuntu Sans) en Linux.
+- Medir: compilar las dos (`npx tauri build --no-bundle`, `cargo build --release` en `gpui-app/`), cerrar AlphaDisk y
+  `node scripts/measure-gpui.mjs --runs 3` (~20 min, abre ventanas). Usa copias de los datos en `/tmp/alphadisk-measure`.
+  Tests del script: `node --test scripts/measure-lib.test.mjs` (vitest excluye `scripts/`).
+- Capturas de la versión GPUI: por Xwayland y `xwd` (receta en `gpui-app/README.md`); con datos reales, nunca al repo.
+
 ## Linux (26/11/2026)
 
 Misma app y mismo frontend; lo que habla con el sistema tiene un archivo de Windows y uno de Linux con la misma
