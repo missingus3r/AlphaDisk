@@ -4,6 +4,7 @@ pub mod commands;
 pub mod elevation;
 pub mod engine;
 pub mod index;
+pub mod measure;
 pub mod model;
 #[cfg(test)]
 pub mod testutil;
@@ -128,6 +129,7 @@ pub fn run() {
             commands::open_recycle_bin,
             commands::open_apps_settings,
             commands::set_marked,
+            commands::measure_queries,
             updates::update_status,
             updates::update_retry,
             updates::update_open_log

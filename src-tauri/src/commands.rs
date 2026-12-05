@@ -58,6 +58,13 @@ pub async fn status(engine: State<'_, Arc<Engine>>) -> Result<AppStatus, String>
     blocking(&engine, |e| e.status()).await
 }
 
+/// `--measure-queries` (scripts/measure-gpui.mjs only): see `measure::queries_for`.
+#[tauri::command]
+pub fn measure_queries() -> Option<Vec<String>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    crate::measure::queries_for(&args)
+}
+
 /// The window has something marked in any tab (`any`) or nothing: an index is never compacted while it does.
 #[tauri::command]
 pub fn set_marked(engine: State<'_, Arc<Engine>>, any: bool) {

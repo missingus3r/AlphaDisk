@@ -1,0 +1,12 @@
+a
+e
+txt
+tipo:video
+tamaño:>100mb
+fecha:semana
+en:Descargas
+.rs
+node_modules
+config
+ext:pdf
+lib

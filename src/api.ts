@@ -8,6 +8,8 @@ export const setVolumes = (letters: string[]) => invoke<void>("set_volumes", { l
 export const status = () => invoke<AppStatus>("status");
 /** Tells the engine whether anything is marked: it never compacts an index while something is. */
 export const setMarked = (any: boolean) => invoke<void>("set_marked", { any });
+/** `--measure-queries` (measurement only): null without it, [] until its file exists. */
+export const measureQueries = () => invoke<string[] | null>("measure_queries");
 /** Relaunches as admin (Windows asks first); this window closes if accepted. `false`: the user said no. */
 export const elevate = () => invoke<boolean>("elevate");
 /** First page (200 rows) of a new search; every call bumps `gen` and cancels the previous one. */

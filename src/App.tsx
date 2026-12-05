@@ -12,6 +12,7 @@ import { HelpOverlay } from "./HelpOverlay";
 import { t } from "./i18n";
 import { resolveKey, type Action } from "./keys";
 import { Legend } from "./Legend";
+import { runMeasureQueries } from "./measure";
 import { nextGroupMode } from "./list/group";
 import type { VolumeStatus } from "./model";
 import { ShortcutBar } from "./ShortcutBar";
@@ -194,6 +195,7 @@ export default function App() {
       .catch(() => {})
       .finally(() => setLoaded(true));
     window.addEventListener("keydown", onKey);
+    void runMeasureQueries();
     onCleanup(() => window.removeEventListener("keydown", onKey));
   });
 
