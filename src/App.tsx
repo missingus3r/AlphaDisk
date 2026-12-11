@@ -1,5 +1,5 @@
 import { homeDir } from "@tauri-apps/api/path";
-import { createEffect, createMemo, createSignal, Match, on, onCleanup, onMount, Show, Switch } from "solid-js";
+import { createEffect, createMemo, createSignal, Match, onSettled, Show, Switch } from "solid-js";
 import { anyMarked } from "./store";
 import { markSelected, openSelected, recycleFrom, revealSelected } from "./actions";
 import * as api from "./api";
@@ -44,7 +44,6 @@ import {
   setStatuses,
   setTab,
   setVolumeInfos,
-  statuses,
   tab,
   ui,
   volumeInfos,
@@ -166,19 +165,23 @@ function onKey(e: KeyboardEvent) {
 
 export default function App() {
   // The engine compacts an index only when nothing is marked (a compaction would drop the marks).
-  createEffect(on(anyMarked, (m) => void api.setMarked(m).catch(() => {})));
+  createEffect(anyMarked, (m) => void api.setMarked(m).catch(() => {}));
   // Nothing is drawn until the first status arrives (it says whether this is the first run).
   const [loaded, setLoaded] = createSignal(false);
 
-  onMount(() => {
+  onSettled(() => {
     const unlisten = [
       api.onIndexProgress((s) => {
         // Late events of a volume that was just deselected are ignored.
         const info = volumeInfos().find((v) => v.letter === s.letter);
         if (info && !info.selected) return;
-        const before = statuses()[s.letter];
-        setStatuses({ ...statuses(), [s.letter]: s });
-        if (s.phase === "ready" && before?.phase !== "ready") setIndexTick((n) => n + 1);
+        // Updater form: two events in one tick must both land (a plain read still sees the last flushed value).
+        let becameReady = false;
+        setStatuses((prev) => {
+          becameReady = s.phase === "ready" && prev[s.letter]?.phase !== "ready";
+          return { ...prev, [s.letter]: s };
+        });
+        if (becameReady) setIndexTick((n) => n + 1);
       }),
       api.onIndexChanged((c) => {
         // A replaced index: that volume's row keys are other files now (its marks and Carpetas' folder go).
@@ -186,7 +189,6 @@ export default function App() {
         else setIndexTick((n) => n + 1);
       }),
     ];
-    onCleanup(() => unlisten.forEach((p) => p.then((f) => f())));
     homeDir()
       .then(setHome)
       .catch(() => {});
@@ -194,7 +196,10 @@ export default function App() {
       .catch(() => {})
       .finally(() => setLoaded(true));
     window.addEventListener("keydown", onKey);
-    onCleanup(() => window.removeEventListener("keydown", onKey));
+    return () => {
+      unlisten.forEach((p) => p.then((f) => f()));
+      window.removeEventListener("keydown", onKey);
+    };
   });
 
   const gridData = createMemo<GridData>(() => {

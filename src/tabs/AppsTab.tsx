@@ -1,5 +1,6 @@
 import { isWindows } from "../platform";
-import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
+import { createMemo, createSignal, For, onCleanup, Show } from "solid-js";
+import { onChange } from "../reactive";
 import { reveal } from "../actions";
 import * as api from "../api";
 import { abbreviatePath, formatCount, formatSize } from "../format";
@@ -60,10 +61,10 @@ export function AppsTab() {
   }
   onCleanup(() => clearTimeout(timer));
 
-  createEffect(on(headerLetter, () => void load()));
-  createEffect(on(indexTick, () => void refresh(), { defer: true }));
+  onChange(headerLetter, () => void load());
+  onChange(indexTick, () => void refresh(), { defer: true });
   // Sizes come from every volume: any replaced index refreshes them in place.
-  createEffect(on(volumeReset, () => void refresh(), { defer: true }));
+  onChange(volumeReset, () => void refresh(), { defer: true });
 
   const q = () => filter("apps").trim().toLowerCase();
   const rows = createMemo(() => {
@@ -71,16 +72,18 @@ export function AppsTab() {
     return words.length ? data().filter((a) => words.every((w) => searchable(a).includes(w))) : data();
   });
 
-  createEffect(() => {
-    list.setCount(rows().length);
-    if (list.selected() >= rows().length) list.setSelected(Math.max(0, rows().length - 1));
-  });
-  createEffect(
-    on(
-      () => list.selected(),
-      (i) => body?.querySelector<HTMLElement>(`[data-i="${i}"]`)?.scrollIntoView({ block: "nearest" }),
-      { defer: true },
-    ),
+  // The keyboard's row count follows the list; a selection past the end moves to the last one.
+  onChange(
+    () => rows().length,
+    (n) => {
+      list.setCount(n);
+      if (list.selected() >= n) list.setSelected(Math.max(0, n - 1));
+    },
+  );
+  onChange(
+    () => list.selected(),
+    (i) => body?.querySelector<HTMLElement>(`[data-i="${i}"]`)?.scrollIntoView({ block: "nearest" }),
+    { defer: true },
   );
 
   /** Enter: show the program's folder (a program without one does nothing). */
@@ -123,25 +126,26 @@ export function AppsTab() {
         </div>
         <div
           class="apps"
-          tabIndex={0}
+          tabindex={0}
           ref={(e) => {
             body = e;
             ui.list = e;
           }}
         >
-          <For each={rows()}>
+          {/* By position: every refresh brings fresh objects for the same programs (they have no id). */}
+          <For each={rows()} keyed={false}>
             {(a, i) => (
-              <div class="app-line" classList={{ selected: list.selected() === i() }} data-i={i()} onMouseDown={() => list.setSelected(i())} onDblClick={() => activate(i())}>
+              <div class={["app-line", { selected: list.selected() === i }]} data-i={i} onMouseDown={() => list.setSelected(i)} onDblClick={() => activate(i)}>
                 <div class="app-main">
-                  <div class="app-name">{a.name}</div>
-                  <div class="app-sub">{sub(a)}</div>
+                  <div class="app-name">{a().name}</div>
+                  <div class="app-sub">{sub(a())}</div>
                 </div>
-                <div class="app-date">{a.installDate ?? ""}</div>
-                <div class="app-size" classList={{ est: !a.fromIndex }} title={a.fromIndex ? t("Lo que ocupa su carpeta") : isWindows() ? t("Tamaño que declara el instalador") : t("Tamaño que declara el paquete")}>
-                  {a.bytes > 0 ? formatSize(a.bytes) : ""}
+                <div class="app-date">{a().installDate ?? ""}</div>
+                <div class={["app-size", { est: !a().fromIndex }]} title={a().fromIndex ? t("Lo que ocupa su carpeta") : isWindows() ? t("Tamaño que declara el instalador") : t("Tamaño que declara el paquete")}>
+                  {a().bytes > 0 ? formatSize(a().bytes) : ""}
                 </div>
                 <div class="app-act">
-                  <button class="text-btn" tabIndex={-1} onMouseDown={(e) => e.preventDefault()} onClick={uninstall}>
+                  <button class="text-btn" tabindex={-1} onMouseDown={(e) => e.preventDefault()} onClick={uninstall}>
                     {t("Desinstalar")}
                   </button>
                 </div>

@@ -1,8 +1,9 @@
-import { createEffect, createMemo, createSignal, on, onCleanup, onMount, Show } from "solid-js";
+import { createMemo, createSignal, onCleanup, onSettled, Show } from "solid-js";
+import { onChange } from "../reactive";
 import * as api from "../api";
 import { category, hasTipo } from "../categories";
 import { formatCount, formatSize } from "../format";
-import { t } from "../i18n";
+import { lang, t } from "../i18n";
 import { HEAD, hitTest, layoutMap, type Box } from "../map/layout";
 import type { EntryRow, MapPage } from "../model";
 import { joinPath } from "../platform";
@@ -211,13 +212,11 @@ export function MapTab() {
     return out;
   };
 
-  function draw() {
-    const { w, h } = size();
-    const p = page();
-    const bs = boxes();
-    const active = activeCats();
-    const hov = hover();
-    const pick = picked();
+  /** Everything a frame depends on (read in the effect's tracking half; the labels also follow the language). */
+  const frame = () => ({ size: size(), p: page(), bs: boxes(), active: activeCats(), hov: hover(), pick: picked(), lang: lang() });
+  type Frame = ReturnType<typeof frame>;
+
+  function draw({ size: { w, h }, p, bs, active, hov, pick }: Frame) {
     const dpr = window.devicePixelRatio || 1;
     if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
       canvas.width = Math.round(w * dpr);
@@ -292,22 +291,22 @@ export function MapTab() {
     if (pickBox) outline(pickBox, "#ececef", 2);
   }
 
-  createEffect(draw);
+  onChange(frame, draw);
 
-  onMount(() => {
+  onSettled(() => {
     const measure = () => setSize({ w: wrap.clientWidth, h: wrap.clientHeight });
     const ro = new ResizeObserver(measure);
     ro.observe(wrap);
     measure();
     // Redraw sharp when the window moves to a screen with another scale.
-    const onDpr = () => draw();
+    const onDpr = () => draw(frame());
     window.addEventListener("resize", onDpr);
-    onCleanup(() => {
-      ro.disconnect();
-      window.removeEventListener("resize", onDpr);
-    });
     ui.list = wrap;
     wrap.focus();
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("resize", onDpr);
+    };
   });
 
   const at = (e: MouseEvent) => {
@@ -316,9 +315,11 @@ export function MapTab() {
   };
   const onMove = (e: MouseEvent) => {
     const r = canvas.getBoundingClientRect();
-    setMouse({ x: e.clientX - r.left, y: e.clientY - r.top });
-    const i = hover();
-    const n = i !== null ? page()?.nodes[i] : undefined;
+    const m = { x: e.clientX - r.left, y: e.clientY - r.top };
+    setMouse(m);
+    // The block under the mouse now: `hover()` still has the last position until the update is flushed.
+    const i = hitTest(boxes(), m.x, m.y)?.node;
+    const n = i !== undefined ? page()?.nodes[i] : undefined;
     wrap.style.cursor = n && (n.isDir || n.id !== null) ? "pointer" : "default";
   };
   const onClick = (e: MouseEvent) => {
@@ -350,17 +351,15 @@ export function MapTab() {
   };
 
   // A new view (volume or folder) starts fresh; live changes refresh it in place.
-  createEffect(on(viewKey, () => void load(false)));
-  createEffect(on(indexTick, () => void refresh(), { defer: true }));
-  createEffect(
-    on(
-      volumeReset,
-      (r) => {
-        // The volume's index was replaced: the ids are gone, so back to the root (`handleReset` dropped the position).
-        if (resetsHeader(r)) void load(false);
-      },
-      { defer: true },
-    ),
+  onChange(viewKey, () => void load(false));
+  onChange(indexTick, () => void refresh(), { defer: true });
+  onChange(
+    volumeReset,
+    (r) => {
+      // The volume's index was replaced: the ids are gone, so back to the root (`handleReset` dropped the position).
+      if (resetsHeader(r)) void load(false);
+    },
+    { defer: true },
   );
 
   const indexing = () => Object.values(statuses()).some((s) => s.phase !== "ready" && s.phase !== "error");
@@ -368,7 +367,7 @@ export function MapTab() {
 
   return (
     <div class="tab-body map-tab">
-      <div class="map-wrap" ref={wrap} tabIndex={0} onMouseMove={onMove} onMouseLeave={() => setMouse(null)} onClick={onClick}>
+      <div class="map-wrap" ref={wrap} tabindex={0} onMouseMove={onMove} onMouseLeave={() => setMouse(null)} onClick={onClick}>
         <canvas class="map-canvas" ref={canvas} style={{ width: `${size().w}px`, height: `${size().h}px` }} />
         <Show when={empty()}>
           <div class="empty map-empty">

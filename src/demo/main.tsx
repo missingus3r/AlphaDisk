@@ -1,7 +1,7 @@
 // Demo entry for the README screenshots: the real frontend with the Tauri IPC mocked and synthetic data.
 // Open `demo.html?tab=search&q=tipo:video` (see scripts/screenshots.mjs). Nothing here ships with the app.
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
-import { render } from "solid-js/web";
+import { render } from "@solidjs/web";
 import App from "../App";
 import { TAB_IDS, type SortKey, type TabId } from "../model";
 import { setFilter, setFolderPos, setSearchSort, setTab } from "../store";

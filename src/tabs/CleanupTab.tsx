@@ -1,5 +1,6 @@
 import { sep, splitPath } from "../platform";
-import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
+import { createMemo, createSignal, For, onCleanup, Show } from "solid-js";
+import { onChange } from "../reactive";
 import { recycleItems, reveal, rowPath } from "../actions";
 import * as api from "../api";
 import { abbreviatePath, formatCount, formatRelative, formatSize } from "../format";
@@ -94,9 +95,12 @@ export function CleanupTab() {
   }
   onCleanup(() => clearTimeout(timer));
 
-  createEffect(on([headerLetter, () => filter("cleanup").trim()], () => void load()));
-  createEffect(on(indexTick, () => void refresh(), { defer: true }));
-  createEffect(on(volumeReset, (r) => resetsHeader(r) && void load(), { defer: true }));
+  onChange(
+    () => [headerLetter(), filter("cleanup").trim()],
+    () => void load(),
+  );
+  onChange(indexTick, () => void refresh(), { defer: true });
+  onChange(volumeReset, (r) => void (resetsHeader(r) && load()), { defer: true });
 
   const lines = createMemo<Line[]>(() => {
     const out: Line[] = [];
@@ -110,16 +114,18 @@ export function CleanupTab() {
     return out;
   });
 
-  createEffect(() => {
-    list.setCount(lines().length);
-    if (list.selected() >= lines().length) list.setSelected(Math.max(0, lines().length - 1));
-  });
-  createEffect(
-    on(
-      () => list.selected(),
-      (i) => body?.querySelector<HTMLElement>(`[data-i="${i}"]`)?.scrollIntoView({ block: "nearest" }),
-      { defer: true },
-    ),
+  // The keyboard's row count follows the lines; a selection past the end moves to the last one.
+  onChange(
+    () => lines().length,
+    (n) => {
+      list.setCount(n);
+      if (list.selected() >= n) list.setSelected(Math.max(0, n - 1));
+    },
+  );
+  onChange(
+    () => list.selected(),
+    (i) => body?.querySelector<HTMLElement>(`[data-i="${i}"]`)?.scrollIntoView({ block: "nearest" }),
+    { defer: true },
   );
 
   const isMarked = (r: EntryRow) => marks("cleanup").has(r.key);
@@ -133,9 +139,11 @@ export function CleanupTab() {
   const markedBytes = () => markedItems().reduce((a, m) => a + m.alloc, 0);
 
   function toggleOpen(key: string) {
-    const s = new Set(open());
-    if (!s.delete(key)) s.add(key);
-    setOpen(s);
+    setOpen((prev) => {
+      const s = new Set(prev);
+      if (!s.delete(key)) s.add(key);
+      return s;
+    });
   }
   /** A group's mark turns all its items on, or off when they all were. */
   function toggleGroup(g: CleanupGroup) {
@@ -143,7 +151,7 @@ export function CleanupTab() {
     if (state(g) === "all") unmark("cleanup", g.items.map((r) => r.key));
     else markAll("cleanup", g.items.map((r) => itemOf(g, r)));
   }
-  const showMore = (key: string) => setShown({ ...shown(), [key]: (shown()[key] ?? PAGE) + PAGE });
+  const showMore = (key: string) => setShown((prev) => ({ ...prev, [key]: (prev[key] ?? PAGE) + PAGE }));
   const openBin = () => void api.openRecycleBin().catch((e) => toast(t(String(e)), { kind: "error" }));
 
   const current = () => lines()[list.selected()];
@@ -233,7 +241,7 @@ export function CleanupTab() {
         </div>
         <div
           class="cleanup"
-          tabIndex={0}
+          tabindex={0}
           ref={(e) => {
             body = e;
             ui.list = e;
@@ -246,10 +254,10 @@ export function CleanupTab() {
                 const g = ln.g;
                 const bin = g.action === "openRecycleBin";
                 return (
-                  <div class="cl-line cl-head" classList={{ selected: sel(), open: !bin && open().has(g.key), bin }} data-i={i()} onMouseDown={() => list.setSelected(i())} onClick={() => activate(i())}>
+                  <div class={["cl-line cl-head", { selected: sel(), open: !bin && open().has(g.key), bin }]} data-i={i()} onMouseDown={() => list.setSelected(i())} onClick={() => activate(i())}>
                     <span class="cl-gutter" onClick={(e) => (e.stopPropagation(), toggleGroup(g))}>
                       <Show when={!bin}>
-                        <span class="cl-mark" classList={{ on: state(g) === "all", some: state(g) === "some" }} />
+                        <span class={["cl-mark", { on: state(g) === "all", some: state(g) === "some" }]} />
                       </Show>
                     </span>
                     <svg class="type-chev cl-chev" viewBox="0 0 10 10" width="9" height="9" aria-hidden="true">
@@ -263,7 +271,7 @@ export function CleanupTab() {
                     </div>
                     <div class="cl-aside">
                       <Show when={bin} fallback={count(g)}>
-                        <button class="text-btn" tabIndex={-1} onMouseDown={(e) => e.preventDefault()} onClick={(e) => (e.stopPropagation(), openBin())}>
+                        <button class="text-btn" tabindex={-1} onMouseDown={(e) => e.preventDefault()} onClick={(e) => (e.stopPropagation(), openBin())}>
                           {t("Abrir la papelera")}
                         </button>
                       </Show>
@@ -275,7 +283,7 @@ export function CleanupTab() {
               if (ln.kind === "more") {
                 const g = ln.g;
                 return (
-                  <div class="cl-line cl-more" classList={{ selected: sel() }} data-i={i()} onMouseDown={() => list.setSelected(i())} onClick={() => activate(i())}>
+                  <div class={["cl-line cl-more", { selected: sel() }]} data-i={i()} onMouseDown={() => list.setSelected(i())} onClick={() => activate(i())}>
                     <span />
                     <span />
                     <span class="cl-more-text">{t("Mostrar {n} más", { n: formatCount(Math.min(PAGE, ln.left)) })}</span>
@@ -287,14 +295,13 @@ export function CleanupTab() {
               const { g, r } = ln;
               return (
                 <div
-                  class="cl-line cl-item"
-                  classList={{ selected: sel(), marked: isMarked(r), deleted: r.deleted }}
+                  class={["cl-line cl-item", { selected: sel(), marked: isMarked(r), deleted: r.deleted }]}
                   data-i={i()}
                   onMouseDown={() => list.setSelected(i())}
                   onDblClick={() => !r.deleted && void reveal(itemOf(g, r))}
                 >
                   <span class="cl-gutter" onClick={() => !r.deleted && toggleMark("cleanup", itemOf(g, r))}>
-                    <span class="cl-mark" classList={{ on: isMarked(r) }} />
+                    <span class={["cl-mark", { on: isMarked(r) }]} />
                   </span>
                   <span />
                   <div class="cl-main">

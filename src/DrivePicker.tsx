@@ -1,4 +1,4 @@
-import { createSignal, For, onMount, Show } from "solid-js";
+import { createSignal, For, onSettled, Show, untrack } from "solid-js";
 import { formatSize } from "./format";
 import { t } from "./i18n";
 import type { VolumeInfo } from "./model";
@@ -9,15 +9,17 @@ import type { VolumeInfo } from "./model";
  * drives), and «Empezar» hands the chosen letters to `set_volumes`.
  */
 export function DrivePicker(props: { volumes: VolumeInfo[]; firstRun: boolean; onDone: (letters: string[]) => void | Promise<void>; onCancel: () => void }) {
-  const [chosen, setChosen] = createSignal<Set<string>>(new Set(props.volumes.filter((v) => v.selected).map((v) => v.letter)));
+  // Seeded once from the selection when the picker opens: a later `volumes()` refresh must not undo the user's clicks.
+  const [chosen, setChosen] = createSignal<Set<string>>(untrack(() => new Set(props.volumes.filter((v) => v.selected).map((v) => v.letter))));
   const [busy, setBusy] = createSignal(false);
   let start!: HTMLButtonElement;
 
-  const toggle = (letter: string) => {
-    const next = new Set(chosen());
-    next.has(letter) ? next.delete(letter) : next.add(letter);
-    setChosen(next);
-  };
+  const toggle = (letter: string) =>
+    setChosen((prev) => {
+      const next = new Set(prev);
+      next.has(letter) ? next.delete(letter) : next.add(letter);
+      return next;
+    });
 
   const go = async () => {
     if (busy() || chosen().size === 0) return;
@@ -30,10 +32,10 @@ export function DrivePicker(props: { volumes: VolumeInfo[]; firstRun: boolean; o
     }
   };
 
-  onMount(() => start?.focus());
+  onSettled(() => start?.focus());
 
   return (
-    <div class="picker" classList={{ overlay: !props.firstRun }}>
+    <div class={["picker", { overlay: !props.firstRun }]}>
       <div class="picker-body">
         <h1>{props.firstRun ? t("Elegí qué discos mirar") : t("Discos")}</h1>
         <p class="picker-intro">{t("AlphaDisk lee la lista de archivos de los discos que marques. Lo podés cambiar después desde el selector de arriba.")}</p>
@@ -43,7 +45,7 @@ export function DrivePicker(props: { volumes: VolumeInfo[]; firstRun: boolean; o
               const on = () => chosen().has(v.letter);
               const used = () => (v.capacity > 0 ? ((v.capacity - v.free) / v.capacity) * 100 : 0);
               return (
-                <button class="drive" classList={{ on: on() }} role="checkbox" aria-checked={on()} onClick={() => toggle(v.letter)}>
+                <button class={["drive", { on: on() }]} role="checkbox" aria-checked={on() ? "true" : "false"} onClick={() => toggle(v.letter)}>
                   <span class="check" aria-hidden="true">
                     <svg viewBox="0 0 12 12" width="12" height="12"><path d="M2.5 6.2l2.3 2.3 4.7-4.9" /></svg>
                   </span>

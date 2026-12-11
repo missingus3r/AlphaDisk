@@ -27,9 +27,8 @@ export function Legend(props: { data: GridData; active: (cat: number) => boolean
           const cat = typeof kind === "number" ? kind : null;
           return (
             <button
-              class="legend-item"
-              classList={{ static: cat === null, faded: anyActive() && (cat === null || !props.active(cat)) }}
-              tabIndex={-1}
+              class={["legend-item", { static: cat === null, faded: anyActive() && (cat === null || !props.active(cat)) }]}
+              tabindex={-1}
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => cat !== null && props.onPick(cat)}
             >

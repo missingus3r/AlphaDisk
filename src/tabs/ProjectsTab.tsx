@@ -1,5 +1,6 @@
 import { joinPath } from "../platform";
-import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
+import { createMemo, createSignal, For, onCleanup, Show } from "solid-js";
+import { onChange } from "../reactive";
 import { itemOf, recycleHeavy, revealSelected } from "../actions";
 import * as api from "../api";
 import { category } from "../categories";
@@ -77,19 +78,20 @@ export function ProjectsTab() {
   }
   onCleanup(() => clearTimeout(timer));
 
-  createEffect(on([headerLetter, () => filter("projects").trim()], () => void load()));
-  createEffect(on(indexTick, () => void refresh(), { defer: true }));
-  createEffect(
-    on(
-      volumeReset,
-      (r) => {
-        if (!resetsHeader(r)) return;
-        // The open projects are kept by id, and the ids of a replaced index are other folders.
-        setOpen(new Set<number>());
-        void load();
-      },
-      { defer: true },
-    ),
+  onChange(
+    () => [headerLetter(), filter("projects").trim()],
+    () => void load(),
+  );
+  onChange(indexTick, () => void refresh(), { defer: true });
+  onChange(
+    volumeReset,
+    (r) => {
+      if (!resetsHeader(r)) return;
+      // The open projects are kept by id, and the ids of a replaced index are other folders.
+      setOpen(new Set<number>());
+      void load();
+    },
+    { defer: true },
   );
 
   const lines = createMemo<Line[]>(() => {
@@ -144,30 +146,34 @@ export function ProjectsTab() {
   }
   onCleanup(() => ro?.disconnect());
 
-  createEffect(() => {
-    list.setCount(lines().length);
-    if (list.selected() >= lines().length) list.setSelected(Math.max(0, lines().length - 1));
-  });
+  // The keyboard's row count follows the lines; a selection past the end moves to the last one.
+  onChange(
+    () => lines().length,
+    (n) => {
+      list.setCount(n);
+      if (list.selected() >= n) list.setSelected(Math.max(0, n - 1));
+    },
+  );
 
-  // Keep the selected line in view when the keyboard moves it.
-  createEffect(
-    on(
-      () => list.selected(),
-      (i) => {
-        const top = layout().tops[i];
-        const ln = lines()[i];
-        if (top === undefined || !ln || !el) return;
-        if (top < el.scrollTop) el.scrollTop = top;
-        else if (top + heightOf(ln) > el.scrollTop + el.clientHeight) el.scrollTop = top + heightOf(ln) - el.clientHeight;
-      },
-      { defer: true },
-    ),
+  // Keep the selected line in view when the keyboard moves it (the layout is read then, not tracked).
+  onChange(
+    () => list.selected(),
+    (i) => {
+      const top = layout().tops[i];
+      const ln = lines()[i];
+      if (top === undefined || !ln || !el) return;
+      if (top < el.scrollTop) el.scrollTop = top;
+      else if (top + heightOf(ln) > el.scrollTop + el.clientHeight) el.scrollTop = top + heightOf(ln) - el.clientHeight;
+    },
+    { defer: true },
   );
 
   function toggle(id: number) {
-    const s = new Set(open());
-    if (!s.delete(id)) s.add(id);
-    setOpen(s);
+    setOpen((prev) => {
+      const s = new Set(prev);
+      if (!s.delete(id)) s.add(id);
+      return s;
+    });
   }
 
   const current = () => lines()[list.selected()];
@@ -241,7 +247,7 @@ export function ProjectsTab() {
         </div>
         <div
           class="list"
-          tabIndex={0}
+          tabindex={0}
           ref={attach}
           onScroll={(ev) => setScrollTop(ev.currentTarget.scrollTop)}
         >
@@ -254,8 +260,7 @@ export function ProjectsTab() {
                   const { p, h } = v.line;
                   return (
                     <div
-                      class="row proj-heavy"
-                      classList={{ selected: list.selected() === i, deleted: h.row.deleted }}
+                      class={["row proj-heavy", { selected: list.selected() === i, deleted: h.row.deleted }]}
                       style={style}
                       onMouseDown={() => list.setSelected(i)}
                       onDblClick={() => activate(i)}
@@ -275,16 +280,15 @@ export function ProjectsTab() {
                 }
                 const p = v.line.p;
                 const r = p.row;
-                const pct = maxAlloc() > 0 ? Math.max(0.5, (r.alloc / maxAlloc()) * 100) : 0;
+                const pct = () => (maxAlloc() > 0 ? Math.max(0.5, (r.alloc / maxAlloc()) * 100) : 0);
                 return (
                   <div
-                    class="row proj"
-                    classList={{ selected: list.selected() === i, open: open().has(r.id), deleted: r.deleted }}
+                    class={["row proj", { selected: list.selected() === i, open: open().has(r.id), deleted: r.deleted }]}
                     style={style}
                     onMouseDown={() => list.setSelected(i)}
                     onClick={() => activate(i)}
                   >
-                    <svg class="type-chev proj-chev" classList={{ none: !p.heavy.length }} viewBox="0 0 10 10" width="9" height="9" aria-hidden="true">
+                    <svg class={["type-chev proj-chev", { none: !p.heavy.length }]} viewBox="0 0 10 10" width="9" height="9" aria-hidden="true">
                       <path d="M3 2l3.5 3L3 8" />
                     </svg>
                     <div class="row-main">
@@ -293,9 +297,9 @@ export function ProjectsTab() {
                         <span class="row-tag">{p.markers.slice(0, TAG_MARKERS).join(" · ")}</span>
                       </div>
                       <div class="row-path">{abbreviatePath(r.dir, home())}</div>
-                      <div class="row-bar" style={{ width: `${pct}%`, "background-color": color }} />
+                      <div class="row-bar" style={{ width: `${pct()}%`, "background-color": color }} />
                     </div>
-                    <div class="proj-deps" classList={{ none: p.heavyAlloc === 0 }}>
+                    <div class={["proj-deps", { none: p.heavyAlloc === 0 }]}>
                       {p.heavyAlloc > 0 ? t("dependencias {size}", { size: formatSize(p.heavyAlloc) }) : t("sin dependencias")}
                     </div>
                     <div class="row-date" title={p.lastActivity > 0 ? new Date(p.lastActivity * 1000).toLocaleString() : undefined}>

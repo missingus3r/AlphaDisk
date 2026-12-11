@@ -6,14 +6,14 @@ export function ToastHost() {
   return (
     <Show when={currentToast()}>
       {(m) => (
-        <div class="toast" classList={{ error: m().kind === "error" }} role="status" aria-live="polite">
+        <div class={["toast", { error: m().kind === "error" }]} role="status" aria-live="polite">
           <span class="toast-dot" />
           <span class="toast-text">{m().text}</span>
           <Show when={m().action}>
             {(a) => (
               <button
                 class="text-btn toast-action"
-                tabIndex={-1}
+                tabindex={-1}
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => {
                   a().run();

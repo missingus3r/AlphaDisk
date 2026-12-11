@@ -1,4 +1,4 @@
-import { For, onCleanup, onMount, Show } from "solid-js";
+import { For, onSettled, Show } from "solid-js";
 import { answerConfirm, pendingConfirm } from "./confirm";
 import { t } from "../i18n";
 
@@ -12,7 +12,7 @@ export function ConfirmModal() {
     <Show when={pendingConfirm()}>
       {(p) => {
         let first!: HTMLButtonElement;
-        onMount(() => {
+        onSettled(() => {
           queueMicrotask(() => first?.focus());
           const key = (e: KeyboardEvent) => {
             if (e.key === "Tab") return;
@@ -22,7 +22,7 @@ export function ConfirmModal() {
             else if (e.key === "Enter" || e.key === " ") (document.activeElement as HTMLElement | null)?.closest?.(".confirm-box button")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
           };
           window.addEventListener("keydown", key, { capture: true });
-          onCleanup(() => window.removeEventListener("keydown", key, { capture: true }));
+          return () => window.removeEventListener("keydown", key, { capture: true });
         });
         return (
           <div class="modal-backdrop" role="dialog" aria-modal="true" onMouseDown={(e) => e.target === e.currentTarget && answerConfirm(false)}>

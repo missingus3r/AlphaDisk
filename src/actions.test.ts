@@ -1,3 +1,4 @@
+import { flush } from "solid-js";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 
 // The backend is mocked: these tests check what the interface asks for and when.
@@ -173,6 +174,8 @@ describe("recycleFrom", () => {
   test("unmarks what can never go", async () => {
     toggleMark("folders", item("C:\\pagefile.sys", 10, 3));
     toggleMark("folders", item("C:\\Windows", 10, 4));
+    // The marks were made before the key press (Solid 2 applies writes on the next flush).
+    flush();
     mocked.checkProtected.mockResolvedValue([
       ["C:\\pagefile.sys", "Es un archivo de sistema de Windows."],
       ["C:\\Windows", "Es parte de Windows."],
@@ -191,6 +194,7 @@ describe("recycleFrom", () => {
     toggleMark("large", item("C:\\t\\a", 10, 1));
     toggleMark("large", item("C:\\t\\b", 10, 2));
     toggleMark("search", item("C:\\t\\z", 10, 9));
+    flush();
     mocked.checkProtected.mockResolvedValue([]);
     mocked.recycle.mockResolvedValue(report({ recycled: ["C:\\t\\a"], failed: [["C:\\t\\b", "En uso."]] }));
     const run = recycleFrom("large");

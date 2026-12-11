@@ -1,5 +1,5 @@
 // App-wide state: active tab, the text of the top box per tab, volumes and their progress.
-import { createSignal, type Accessor, type Setter } from "solid-js";
+import { createSignal, type Accessor, type Signal } from "solid-js";
 import type { GroupMode } from "./list/group";
 import { TAB_IDS, type Crumb, type EntryRow, type SortKey, type TabId, type VolumeInfo, type VolumeStatus } from "./model";
 
@@ -9,7 +9,7 @@ export const [tab, setTab] = createSignal<TabId>("search");
  * The top box keeps one text per tab: in Buscar it is the search, in the other tabs the filter of that
  * tab's list (Tasks 12–17 pass it to their commands).
  */
-const filters = Object.fromEntries(TAB_IDS.map((id) => [id, createSignal("")])) as Record<TabId, [Accessor<string>, Setter<string>]>;
+const filters = Object.fromEntries(TAB_IDS.map((id) => [id, createSignal("")])) as Record<TabId, Signal<string>>;
 export const filter = (id: TabId): string => filters[id][0]();
 export const setFilter = (id: TabId, text: string): void => void filters[id][1](text);
 
@@ -17,7 +17,7 @@ export const setFilter = (id: TabId, text: string): void => void filters[id][1](
 export interface ListState {
   selected: Accessor<number>;
   setSelected: (i: number) => void;
-  count: Accessor<number>;
+  count: () => number;
   setCount: (n: number) => void;
   /** Rows the selection steps over (group headers). */
   skip?: (i: number) => boolean;
@@ -25,8 +25,10 @@ export interface ListState {
 
 function listState(): ListState {
   const [selected, setSelected] = createSignal(0);
-  const [count, setCount] = createSignal(0);
-  return { selected, setSelected: (i) => setSelected(i), count, setCount: (n) => setCount(n) };
+  // Only the keyboard reads the count, when a key comes: a plain number is always current (a signal would keep
+  // the old count until the next flush, and nothing on screen follows it).
+  let count = 0;
+  return { selected, setSelected: (i) => setSelected(i), count: () => count, setCount: (n) => void (count = n) };
 }
 
 export const lists = Object.fromEntries(TAB_IDS.map((id) => [id, listState()])) as Record<TabId, ListState>;
@@ -89,39 +91,48 @@ export function marksAfterReset(marks: ReadonlyMap<number, Item>, letter: string
  */
 const markSignals = Object.fromEntries(TAB_IDS.map((id) => [id, createSignal<ReadonlyMap<number, Item>>(new Map())])) as Record<
   TabId,
-  [Accessor<ReadonlyMap<number, Item>>, Setter<ReadonlyMap<number, Item>>]
+  Signal<ReadonlyMap<number, Item>>
 >;
 export const marks = (id: TabId): ReadonlyMap<number, Item> => markSignals[id][0]();
+/**
+ * Changes the marks of `id` from their latest value: a read right after a write still gives the last flushed
+ * value, so two changes in one tick must build on the pending one. Returning `prev` changes nothing.
+ */
+const updateMarks = (id: TabId, fn: (prev: ReadonlyMap<number, Item>) => ReadonlyMap<number, Item>): void => void markSignals[id][1](fn);
 export function toggleMark(id: TabId, item: Item): void {
-  if (item.key === undefined) return;
-  const next = new Map(marks(id));
-  if (next.has(item.key)) next.delete(item.key);
-  else next.set(item.key, item);
-  markSignals[id][1](next);
+  const key = item.key;
+  if (key === undefined) return;
+  updateMarks(id, (prev) => {
+    const next = new Map(prev);
+    if (next.has(key)) next.delete(key);
+    else next.set(key, item);
+    return next;
+  });
 }
 /** Marks every one of `items` (the ones already marked stay). */
 export function markAll(id: TabId, items: Item[]): void {
-  const next = new Map(marks(id));
-  for (const it of items) if (it.key !== undefined) next.set(it.key, it);
-  markSignals[id][1](next);
+  updateMarks(id, (prev) => {
+    const next = new Map(prev);
+    for (const it of items) if (it.key !== undefined) next.set(it.key, it);
+    return next;
+  });
 }
 export function unmark(id: TabId, keys: Iterable<number>): void {
-  const next = new Map(marks(id));
-  for (const k of keys) next.delete(k);
-  if (next.size !== marks(id).size) markSignals[id][1](next);
+  updateMarks(id, (prev) => {
+    const next = new Map(prev);
+    for (const k of keys) next.delete(k);
+    return next.size !== prev.size ? next : prev;
+  });
 }
 /** Clears the marks of one tab, or of all of them. */
 export function clearMarks(id?: TabId): void {
-  for (const t of id ? [id] : TAB_IDS) if (marks(t).size) markSignals[t][1](new Map());
+  for (const t of id ? [id] : TAB_IDS) updateMarks(t, (prev) => (prev.size ? new Map() : prev));
 }
 /** Whether any tab has something marked (the engine never compacts an index while one does). */
 export const anyMarked = (): boolean => TAB_IDS.some((t) => marks(t).size > 0);
 /** Drops, in every tab, the marks of the volume whose index was replaced. */
 function dropMarksOf(letter: string): void {
-  for (const t of TAB_IDS) {
-    const next = marksAfterReset(marks(t), letter);
-    if (next !== marks(t)) markSignals[t][1](next);
-  }
+  for (const t of TAB_IDS) updateMarks(t, (prev) => marksAfterReset(prev, letter));
 }
 
 export const [firstRun, setFirstRun] = createSignal(false);
@@ -205,9 +216,7 @@ export const [mapPos, setMapPos] = createSignal<FolderPos | undefined>(undefined
  */
 export function handleReset(letter: string): void {
   dropMarksOf(letter);
-  const pos = folderPos();
-  if (pos && sameVolume(pos.letter, letter)) setFolderPos(undefined);
-  const mp = mapPos();
-  if (mp && sameVolume(mp.letter, letter)) setMapPos(undefined);
+  setFolderPos((pos) => (pos && sameVolume(pos.letter, letter) ? undefined : pos));
+  setMapPos((mp) => (mp && sameVolume(mp.letter, letter) ? undefined : mp));
   setVolumeReset((r) => ({ letter, n: (r?.n ?? 0) + 1 }));
 }

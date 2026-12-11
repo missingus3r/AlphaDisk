@@ -1,4 +1,5 @@
-import { createEffect, createSignal, on, onCleanup, Show } from "solid-js";
+import { createSignal, onCleanup, Show } from "solid-js";
+import { onChange } from "../reactive";
 import { revealSelected } from "../actions";
 import * as api from "../api";
 import { formatCount } from "../format";
@@ -156,19 +157,17 @@ export function FoldersTab() {
     delete currentRow.folders;
   });
   // A new view (volume, folder or filter) starts from the top; live changes refresh it in place.
-  createEffect(on(viewKey, () => void load(false)));
-  createEffect(on(indexTick, () => void refresh(), { defer: true }));
-  createEffect(
-    on(
-      volumeReset,
-      (r) => {
-        // The volume's index was replaced: the ids are gone, so back to the root (`handleReset` dropped the position).
-        if (!resetsHeader(r)) return;
-        reselect = undefined;
-        void load(false);
-      },
-      { defer: true },
-    ),
+  onChange(viewKey, () => void load(false));
+  onChange(indexTick, () => void refresh(), { defer: true });
+  onChange(
+    volumeReset,
+    (r) => {
+      // The volume's index was replaced: the ids are gone, so back to the root (`handleReset` dropped the position).
+      if (!resetsHeader(r)) return;
+      reselect = undefined;
+      void load(false);
+    },
+    { defer: true },
   );
 
   const indexing = () => Object.values(statuses()).some((s) => s.phase !== "ready" && s.phase !== "error");

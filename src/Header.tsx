@@ -1,4 +1,4 @@
-import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
+import { createEffect, createSignal, For, Show } from "solid-js";
 import * as api from "./api";
 import { formatCount, formatSize } from "./format";
 import { t } from "./i18n";
@@ -26,7 +26,7 @@ function SlowMode() {
   return (
     <div class="slow-mode">
       <span>{t("Modo lento (sin admin)")}</span>
-      <button class="text-btn" tabIndex={-1} disabled={busy()} onMouseDown={(e) => e.preventDefault()} onClick={go}>
+      <button class="text-btn" tabindex={-1} disabled={busy()} onMouseDown={(e) => e.preventDefault()} onClick={go}>
         {t("Abrir como admin")}
       </button>
     </div>
@@ -79,8 +79,8 @@ function VolumeMenu() {
 
   const close = () => setOpen(false);
   // While open: a click outside or Esc closes it (Esc never reaches the app's shortcuts).
-  createEffect(() => {
-    if (!open()) return;
+  createEffect(open, (isOpen) => {
+    if (!isOpen) return;
     const onDoc = (e: MouseEvent) => !root.contains(e.target as Node) && close();
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
@@ -90,10 +90,10 @@ function VolumeMenu() {
     };
     document.addEventListener("mousedown", onDoc);
     window.addEventListener("keydown", onKey, { capture: true });
-    onCleanup(() => {
+    return () => {
       document.removeEventListener("mousedown", onDoc);
       window.removeEventListener("keydown", onKey, { capture: true });
-    });
+    };
   });
 
   const locals = () => volumeInfos().filter((v) => !v.cloud);
@@ -112,7 +112,7 @@ function VolumeMenu() {
 
   return (
     <div class="volmenu" ref={root}>
-      <button class="volbtn" tabIndex={-1} onMouseDown={(e) => e.preventDefault()} onClick={() => setOpen(!open())} aria-haspopup="menu" aria-expanded={open()}>
+      <button class="volbtn" tabindex={-1} onMouseDown={(e) => e.preventDefault()} onClick={() => setOpen(!open())} aria-haspopup="menu" aria-expanded={open() ? "true" : "false"}>
         {headerLetter() ?? "—"}
         <svg viewBox="0 0 10 10" width="9" height="9"><path d="M2 3.5l3 3 3-3" /></svg>
       </button>
@@ -154,20 +154,20 @@ function Breadcrumbs(props: { crumbs: Crumb[]; go?: (id: number) => void }) {
   };
   return (
     <nav class="crumbs" aria-label={t("Ruta")}>
-      <For each={shown()}>
+      {/* By position: every load brings fresh objects for the same folders. */}
+      <For each={shown()} keyed={false}>
         {(c, i) => (
           <>
-            <Show when={i() > 0}>
+            <Show when={i > 0}>
               <svg class="crumb-sep" viewBox="0 0 10 10" width="8" height="8" aria-hidden="true">
                 <path d="M3 1.5l3.5 3.5L3 8.5" />
               </svg>
             </Show>
-            <Show when={c} fallback={<span class="crumb-gap">…</span>}>
+            <Show when={c()} fallback={<span class="crumb-gap">…</span>}>
               {(c) => (
                 <button
-                  class="crumb"
-                  classList={{ current: c().id === props.crumbs[props.crumbs.length - 1].id }}
-                  tabIndex={-1}
+                  class={["crumb", { current: c().id === props.crumbs[props.crumbs.length - 1].id }]}
+                  tabindex={-1}
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => props.go?.(c().id)}
                 >
@@ -217,7 +217,7 @@ export function Header() {
         <VolumeMenu />
       </div>
       {/* The Mapa has no list to filter: the box keeps its place (the header does not jump) but is not there. */}
-      <label class="searchbox" classList={{ away: tab() === "map" }}>
+      <label class={["searchbox", { away: tab() === "map" }]}>
         <svg class="searchbox-icon" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
           <circle cx="7" cy="7" r="4.5" />
           <path d="M10.5 10.5l3 3" />
@@ -225,7 +225,7 @@ export function Header() {
         <input
           ref={(el) => (ui.searchInput = el)}
           type="text"
-          spellcheck={false}
+          spellcheck="false"
           autocomplete="off"
           placeholder={tab() === "search" ? t("Buscar en todo el disco") : t("Filtrar esta lista")}
           value={filter(tab())}

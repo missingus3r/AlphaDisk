@@ -1,10 +1,11 @@
-import { createEffect, createSignal, For, Match, on, onCleanup, onMount, Switch } from "solid-js";
+import { createSignal, For, Match, onCleanup, onSettled, Switch } from "solid-js";
+import { onChange } from "../reactive";
 import { revealSelected } from "../actions";
 import * as api from "../api";
 import { formatCount } from "../format";
 import { t } from "../i18n";
 import { FileList, MarkSummary } from "../list/FileList";
-import { SEARCH_SORTS, type EntryRow, type SearchPage } from "../model";
+import { SEARCH_SORTS, type EntryRow, type SearchPage, type SortKey } from "../model";
 import { mergeTop } from "./top";
 import { currentRow, filter, indexTick, lists, localLetters, marks, searchSort, setFilter, setSearchSort, statuses, ui, volumeReset } from "../store";
 
@@ -24,7 +25,7 @@ function ExampleChoice(props: { add: (ex: string) => void }) {
       <span class="sort-lead">{t("probá")}</span>
       <For each={EXAMPLES}>
         {(ex) => (
-          <button class="sort-opt" tabIndex={-1} onMouseDown={(e) => e.preventDefault()} onClick={() => props.add(ex)}>
+          <button class="sort-opt" tabindex={-1} onMouseDown={(e) => e.preventDefault()} onClick={() => props.add(ex)}>
             {ex}
           </button>
         )}
@@ -41,12 +42,11 @@ function SortChoice() {
       <For each={SEARCH_SORTS}>
         {(s) => (
           <button
-            class="sort-opt"
-            classList={{ active: searchSort() === s.key }}
+            class={["sort-opt", { active: searchSort() === s.key }]}
             role="radio"
-            aria-checked={searchSort() === s.key}
+            aria-checked={searchSort() === s.key ? "true" : "false"}
             data-text={t(s.label)}
-            tabIndex={-1}
+            tabindex={-1}
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => setSearchSort(s.key)}
           >
@@ -73,18 +73,25 @@ export function SearchTab() {
   const [version, setVersion] = createSignal(0);
   const [total, setTotal] = createSignal(0);
   const [maxAlloc, setMaxAlloc] = createSignal(0);
-  const [settled, setSettled] = createSignal(true);
+  /**
+   * The query and order whose reply is on screen (or failed). Until the reply to a new one lands the view is not
+   * settled and «Nada coincide» waits; a refresh of the same one keeps what is on screen. Derived, not written when
+   * a search starts: the screen never shows the new query with a stale «settled».
+   */
+  const [answered, setAnswered] = createSignal<string | null>(null);
+  const viewOf = (q: string, sort: SortKey) => `${sort}|${q}`;
+  const settled = () => answered() === viewOf(query(), searchSort());
   const [top, setTop] = createSignal<EntryRow[]>([]);
   let gen = 0;
   let seq = 0;
   let fresh = false;
   let listEl: HTMLDivElement | undefined;
+  /** The total of the search on screen, for `need` (a signal read right after its write still gives the old value). */
+  let totalNow = 0;
 
-  const absorb = (rows: EntryRow[]) => {
-    let m = maxAlloc();
-    for (const r of rows) if (r.alloc > m) m = r.alloc;
-    setMaxAlloc(m);
-  };
+  const largest = (rows: EntryRow[], m = 0) => rows.reduce((a, r) => Math.max(a, r.alloc), m);
+  /** Pages can land in the same tick: each one builds on the pending value, not on the last flushed one. */
+  const absorb = (rows: EntryRow[]) => setMaxAlloc((m) => largest(rows, m));
 
   /** Loads page `p` of the search `g`; it replaces whatever that page showed when it arrives. */
   function fetchPage(g: number, p: number) {
@@ -111,8 +118,9 @@ export function SearchTab() {
     for (const p of [...pages.keys()]) if (!old.includes(p)) pages.delete(p);
     loading.clear();
     if (res.rows.length) pages.set(0, res.rows);
-    setMaxAlloc(0);
-    for (const rows of pages.values()) absorb(rows);
+    let m = 0;
+    for (const rows of pages.values()) m = largest(rows, m);
+    setMaxAlloc(m);
     // Last, so the rows re-read the pages that are there now.
     setVersion((v) => v + 1);
     for (const p of old) fetchPage(res.gen, p);
@@ -121,28 +129,29 @@ export function SearchTab() {
   /** `keep`: a refresh of the same query (index changes) keeps the selection and the scroll. */
   async function run(q: string, keep: boolean) {
     const my = ++seq;
+    const view = viewOf(q, searchSort());
     // A refresh that overtakes a new query still has to start that query from the top.
     if (!keep) fresh = true;
     if (!q.trim()) {
       gen = 0;
       show({ gen: 0, total: 0, rows: [] }, false);
+      totalNow = 0;
       setTotal(0);
       if (!keep) {
         list.setCount(top().length);
         list.setSelected(0);
         if (listEl) listEl.scrollTop = 0;
       }
-      setSettled(true);
+      setAnswered(view);
       await loadTop(my, keep);
       return;
     }
-    // A refresh leaves what is on screen (results or «Nada coincide») until its reply arrives.
-    if (!keep) setSettled(false);
+    // A refresh leaves what is on screen (results or «Nada coincide») until its reply arrives (see `settled`).
     let res: SearchPage;
     try {
       res = await api.search(q, searchSort());
     } catch {
-      if (my === seq) setSettled(true);
+      if (my === seq) setAnswered(view);
       return;
     }
     if (my !== seq || res.gen < gen) return; // a newer search is on its way or already shown
@@ -150,6 +159,7 @@ export function SearchTab() {
     keep = keep && !fresh;
     fresh = false;
     show(res, keep);
+    totalNow = res.total;
     setTotal(res.total);
     list.setCount(res.total);
     if (keep) list.setSelected(Math.min(list.selected(), Math.max(0, res.total - 1)));
@@ -157,7 +167,7 @@ export function SearchTab() {
       list.setSelected(0);
       if (listEl) listEl.scrollTop = 0;
     }
-    setSettled(true);
+    setAnswered(view);
     // Pages asked for while this refresh was on its way came back empty: ask again for what is on screen.
     if (keep) need(wanted[0], wanted[1]);
   }
@@ -182,7 +192,7 @@ export function SearchTab() {
   function need(from: number, to: number) {
     wanted = [from, to];
     if (!gen) return;
-    for (let p = Math.floor(from / PAGE); p * PAGE < Math.min(to, total()); p++) if (!pages.has(p) && !loading.has(p)) fetchPage(gen, p);
+    for (let p = Math.floor(from / PAGE); p * PAGE < Math.min(to, totalNow); p++) if (!pages.has(p) && !loading.has(p)) fetchPage(gen, p);
   }
 
   /**
@@ -220,16 +230,23 @@ export function SearchTab() {
   onCleanup(() => delete currentRow.search);
 
   // A new query or a new order starts from the top.
-  createEffect(on([query, searchSort], ([q]) => run(q, false)));
+  onChange(
+    () => [query(), searchSort()] as const,
+    ([q]) => void run(q, false),
+  );
   // Live changes, or a volume that finished indexing: same query, fresh rows.
-  createEffect(on(indexTick, () => void refresh(), { defer: true }));
+  onChange(indexTick, () => void refresh(), { defer: true });
   // A volume's index was replaced: its old ids mean nothing, so the same query runs again, in place (the
   // other volumes' rows and the scroll stay).
-  createEffect(on(volumeReset, () => void refresh(), { defer: true }));
+  onChange(volumeReset, () => void refresh(), { defer: true });
   // A disk that starts or stops being indexed changes the top 100 (the statuses arrive after the first run).
-  createEffect(on(() => localLetters().join("|"), () => void refresh(), { defer: true }));
+  onChange(
+    () => localLetters().join("|"),
+    () => void refresh(),
+    { defer: true },
+  );
 
-  onMount(() => ui.searchInput?.focus());
+  onSettled(() => ui.searchInput?.focus());
 
   const filesKnown = () => Object.values(statuses()).reduce((a, s) => a + s.files, 0);
   const stillIndexing = () => localLetters().some((l) => statuses()[l]?.phase !== "ready");
@@ -272,7 +289,7 @@ export function SearchTab() {
             <div class="empty-examples">
               <For each={EXAMPLES}>
                 {(ex) => (
-                  <button class="example" tabIndex={-1} onMouseDown={(e) => e.preventDefault()} onClick={() => addExample(ex)}>
+                  <button class="example" tabindex={-1} onMouseDown={(e) => e.preventDefault()} onClick={() => addExample(ex)}>
                     {ex}
                   </button>
                 )}

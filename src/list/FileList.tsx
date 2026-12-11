@@ -1,4 +1,5 @@
-import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show } from "solid-js";
+import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
+import { onChange } from "../reactive";
 import { category, FOLDER_ICON } from "../categories";
 import { abbreviatePath, formatCount, formatRelative, formatSize } from "../format";
 import { locale, t } from "../i18n";
@@ -52,8 +53,7 @@ function Row(props: {
 }) {
   return (
     <div
-      class="row"
-      classList={{ selected: props.selected, marked: props.marked, deleted: !!props.row?.deleted, pending: !props.row && !props.head, "group-head": !!props.head }}
+      class={["row", { selected: props.selected, marked: props.marked, deleted: !!props.row?.deleted, pending: !props.row && !props.head, "group-head": !!props.head }]}
       style={{ transform: `translateY(${props.top}px)` }}
       onMouseDown={props.onSelect}
       onDblClick={props.onActivate}
@@ -123,11 +123,11 @@ export function FileList(props: FileListProps & { ref?: (el: HTMLDivElement) => 
   const [scrollTop, setScrollTop] = createSignal(0);
   const [height, setHeight] = createSignal(0);
 
-  onMount(() => {
+  onSettled(() => {
     setHeight(el.clientHeight);
     const ro = new ResizeObserver(() => setHeight(el.clientHeight));
     ro.observe(el);
-    onCleanup(() => ro.disconnect());
+    return () => ro.disconnect();
   });
 
   const fullH = () => props.total * ROW_H;
@@ -149,34 +149,35 @@ export function FileList(props: FileListProps & { ref?: (el: HTMLDivElement) => 
     return Array.from({ length: b - a }, (_, k) => a + k);
   });
 
-  createEffect(() => {
-    const [a, b] = range();
-    if (props.total > 0) props.need(a, Math.min(props.total, b + PREFETCH));
-  });
+  onChange(
+    () => [range(), props.total, props.need] as const,
+    ([[a, b], total, need]) => {
+      if (total > 0) need(a, Math.min(total, b + PREFETCH));
+    },
+  );
 
   // Keep the selection in view when the keyboard moves it.
-  createEffect(
-    on(
-      () => props.selected,
-      (sel) => {
-        const top = sel * ROW_H;
-        const off = offset();
-        const h = el.clientHeight;
-        let want = off;
-        if (top < off) want = top;
-        else if (top + ROW_H > off + h) want = top + ROW_H - h;
-        // One scroll pixel can be several content pixels: round towards keeping the row whole.
-        if (want > off) el.scrollTop = Math.ceil(want / ratio());
-        else if (want < off) el.scrollTop = Math.floor(want / ratio());
-      },
-      { defer: true },
-    ),
+  // Only the selection is tracked: the scroll position and ratio are read when it moves (the apply half tracks nothing).
+  onChange(
+    () => props.selected,
+    (sel) => {
+      const top = sel * ROW_H;
+      const off = offset();
+      const h = el.clientHeight;
+      let want = off;
+      if (top < off) want = top;
+      else if (top + ROW_H > off + h) want = top + ROW_H - h;
+      // One scroll pixel can be several content pixels: round towards keeping the row whole.
+      if (want > off) el.scrollTop = Math.ceil(want / ratio());
+      else if (want < off) el.scrollTop = Math.floor(want / ratio());
+    },
+    { defer: true },
   );
 
   return (
     <div
       class="list"
-      tabIndex={0}
+      tabindex={0}
       ref={(e) => {
         el = e;
         props.ref?.(e);
@@ -220,7 +221,7 @@ export function MarkSummary(props: { tab: TabId }) {
             ? t("1 marcado ({size})", { size: formatSize(bytes()) })
             : t("{n} marcados ({size})", { n: formatCount(all().length), size: formatSize(bytes()) })}
         </span>
-        <button class="text-btn" tabIndex={-1} onMouseDown={(e) => e.preventDefault()} onClick={() => clearMarks(props.tab)}>
+        <button class="text-btn" tabindex={-1} onMouseDown={(e) => e.preventDefault()} onClick={() => clearMarks(props.tab)}>
           {t("Desmarcar")}
         </button>
       </span>

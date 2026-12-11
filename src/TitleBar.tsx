@@ -19,9 +19,8 @@ export function TitleBar(props: { tabs: boolean }) {
         <For each={props.tabs ? TABS : []}>
           {(item) => (
             <button
-              class="tab"
-              classList={{ active: tab() === item.id }}
-              tabIndex={-1}
+              class={["tab", { active: tab() === item.id }]}
+              tabindex={-1}
               onMouseDown={keepFocus}
               onClick={() => setTab(item.id)}
               aria-current={tab() === item.id ? "page" : undefined}
@@ -35,13 +34,13 @@ export function TitleBar(props: { tabs: boolean }) {
         </For>
       </nav>
       <div class="titlebar-spacer" data-tauri-drag-region />
-      <button class="winbtn" tabIndex={-1} onMouseDown={keepFocus} title={t("Minimizar")} aria-label={t("Minimizar")} onClick={() => win.minimize()}>
+      <button class="winbtn" tabindex={-1} onMouseDown={keepFocus} title={t("Minimizar")} aria-label={t("Minimizar")} onClick={() => win.minimize()}>
         <svg viewBox="0 0 10 10" width="10" height="10"><path d="M0 5h10" /></svg>
       </button>
-      <button class="winbtn" tabIndex={-1} onMouseDown={keepFocus} title={t("Maximizar")} aria-label={t("Maximizar")} onClick={() => win.toggleMaximize()}>
+      <button class="winbtn" tabindex={-1} onMouseDown={keepFocus} title={t("Maximizar")} aria-label={t("Maximizar")} onClick={() => win.toggleMaximize()}>
         <svg viewBox="0 0 10 10" width="10" height="10"><path d="M.5.5h9v9h-9z" /></svg>
       </button>
-      <button class="winbtn close" tabIndex={-1} onMouseDown={keepFocus} title={t("Cerrar")} aria-label={t("Cerrar")} onClick={() => win.close()}>
+      <button class="winbtn close" tabindex={-1} onMouseDown={keepFocus} title={t("Cerrar")} aria-label={t("Cerrar")} onClick={() => win.close()}>
         <svg viewBox="0 0 10 10" width="10" height="10"><path d="M0 0l10 10M10 0L0 10" /></svg>
       </button>
     </header>

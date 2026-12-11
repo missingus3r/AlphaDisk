@@ -1,4 +1,5 @@
-import { createEffect, createMemo, createSignal, on, onCleanup, Show } from "solid-js";
+import { createMemo, createSignal, onCleanup, Show } from "solid-js";
+import { onChange } from "../reactive";
 import { revealSelected } from "../actions";
 import * as api from "../api";
 import { category } from "../categories";
@@ -37,16 +38,16 @@ export function LargeTab() {
   const [items, setItems] = createSignal<Item[]>([]);
   let seq = 0;
   let listEl: HTMLDivElement | undefined;
+  /** The total on screen, for `need` (a signal read right after its write still gives the old value). */
+  let totalNow = 0;
 
   /** What the view is of: a reply for another one is dropped. */
   const viewKey = () => `${letter()}|${filter("large").trim()}|${mode()}`;
   let key = "";
 
-  const absorb = (rows: EntryRow[]) => {
-    let m = maxAlloc();
-    for (const r of rows) if (r.alloc > m) m = r.alloc;
-    setMaxAlloc(m);
-  };
+  const largest = (rows: EntryRow[], m = 0) => rows.reduce((a, r) => Math.max(a, r.alloc), m);
+  /** Pages can land in the same tick: each one builds on the pending value, not on the last flushed one. */
+  const absorb = (rows: EntryRow[]) => setMaxAlloc((m) => largest(rows, m));
 
   function buildItems(rows: EntryRow[]): Item[] {
     const m = mode();
@@ -74,6 +75,7 @@ export function LargeTab() {
       setSettled(false);
     }
     if (!l) {
+      totalNow = 0;
       setTotal(0);
       setItems([]);
       list.setCount(0);
@@ -90,25 +92,30 @@ export function LargeTab() {
     if (my !== seq || k !== viewKey()) return;
     keep = keep && key === k;
     key = k;
+    // Built here and used below: `items()` keeps the old list until the update is flushed.
+    let built: Item[] = [];
     if (mode() === "none") {
       // Keep the other loaded pages on screen and swap each one when its fresh copy arrives.
       const old = keep ? [...pages.keys()].filter((p) => p !== 0 && p * PAGE < res.total) : [];
       for (const p of [...pages.keys()]) if (!old.includes(p)) pages.delete(p);
       loading.clear();
       pages.set(0, res.rows);
-      setMaxAlloc(0);
-      for (const rows of pages.values()) absorb(rows);
+      let m = 0;
+      for (const rows of pages.values()) m = largest(rows, m);
+      setMaxAlloc(m);
       setItems([]);
       setVersion((v) => v + 1);
       for (const p of old) fetchPage(my, p);
     } else {
       pages.clear();
       loading.clear();
-      setMaxAlloc(res.rows.reduce((m, r) => Math.max(m, r.alloc), 0));
-      setItems(buildItems(res.rows));
+      setMaxAlloc(largest(res.rows));
+      built = buildItems(res.rows);
+      setItems(built);
     }
+    totalNow = res.total;
     setTotal(res.total);
-    const count = mode() === "none" ? res.total : items().length;
+    const count = mode() === "none" ? res.total : built.length;
     list.setCount(count);
     if (keep) list.setSelected(Math.min(list.selected(), Math.max(0, count - 1)));
     else {
@@ -140,7 +147,7 @@ export function LargeTab() {
   function need(from: number, to: number) {
     wanted = [from, to];
     if (mode() !== "none") return;
-    for (let p = Math.floor(from / PAGE); p * PAGE < Math.min(to, total()); p++) if (!pages.has(p) && !loading.has(p)) fetchPage(seq, p);
+    for (let p = Math.floor(from / PAGE); p * PAGE < Math.min(to, totalNow); p++) if (!pages.has(p) && !loading.has(p)) fetchPage(seq, p);
   }
 
   // One refresh at a time and at most every REFRESH_MS: a disk that changes all the time never starves a load.
@@ -186,9 +193,9 @@ export function LargeTab() {
   };
 
   // A new view (volume, filter or grouping) starts from the top; live changes refresh it in place.
-  createEffect(on(viewKey, () => void load(false)));
-  createEffect(on(indexTick, () => void refresh(), { defer: true }));
-  createEffect(on(volumeReset, (r) => resetsHeader(r) && void load(false), { defer: true }));
+  onChange(viewKey, () => void load(false));
+  onChange(indexTick, () => void refresh(), { defer: true });
+  onChange(volumeReset, (r) => void (resetsHeader(r) && load(false)), { defer: true });
 
   const count = () => (mode() === "none" ? total() : items().length);
   const shown = createMemo(() => (mode() === "none" ? total() : Math.min(total(), GROUP_LIMIT)));

@@ -82,7 +82,7 @@ On Linux every disk is walked as your own user (no root, no raw reads): the walk
 | Part | Uses |
 | --- | --- |
 | Window and backend | [Tauri 2](https://tauri.app) (Rust) on WebView2 |
-| UI | [SolidJS](https://www.solidjs.com) 1.9, TypeScript and Vite 8 |
+| UI | [SolidJS](https://www.solidjs.com) 2.0, TypeScript and Vite 8 |
 | Index and Windows | windows-sys and windows (MFT, USN journal, Recycle Bin, shell), rayon, winreg, twox-hash |
 | Linux | WebKitGTK, GIO (open, show in Files, the trash), libc (inotify, `lstat`, I/O priority) |
 | Tests | Vitest and `cargo test` |

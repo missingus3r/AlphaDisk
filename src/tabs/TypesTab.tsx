@@ -1,4 +1,5 @@
-import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
+import { createMemo, createSignal, For, onCleanup, Show } from "solid-js";
+import { onChange } from "../reactive";
 import * as api from "../api";
 import { category, CATEGORIES } from "../categories";
 import { formatCount, formatSize } from "../format";
@@ -79,9 +80,9 @@ export function TypesTab() {
   }
   onCleanup(() => clearTimeout(timer));
 
-  createEffect(on(headerLetter, () => void load()));
-  createEffect(on(indexTick, () => void refresh(), { defer: true }));
-  createEffect(on(volumeReset, (r) => resetsHeader(r) && void load(), { defer: true }));
+  onChange(headerLetter, () => void load());
+  onChange(indexTick, () => void refresh(), { defer: true });
+  onChange(volumeReset, (r) => void (resetsHeader(r) && load()), { defer: true });
 
   const parsed = createMemo(() => parseFilter(filter("types")));
   /** Categories (and, with extension words, only their matching extensions) that pass the box. */
@@ -111,15 +112,21 @@ export function TypesTab() {
   const maxCat = () => shown().reduce((m, c) => Math.max(m, c.bytes), 0);
   const totalBytes = () => shown().reduce((a, c) => a + c.bytes, 0);
 
-  createEffect(() => {
-    list.setCount(lines().length);
-    if (list.selected() >= lines().length) list.setSelected(Math.max(0, lines().length - 1));
-  });
+  // The keyboard's row count follows the lines; a selection past the end moves to the last one.
+  onChange(
+    () => lines().length,
+    (n) => {
+      list.setCount(n);
+      if (list.selected() >= n) list.setSelected(Math.max(0, n - 1));
+    },
+  );
 
   function toggle(cat: number) {
-    const s = new Set(open());
-    if (!s.delete(cat)) s.add(cat);
-    setOpen(s);
+    setOpen((prev) => {
+      const s = new Set(prev);
+      if (!s.delete(cat)) s.add(cat);
+      return s;
+    });
   }
 
   function activate(i: number) {
@@ -136,12 +143,10 @@ export function TypesTab() {
   });
 
   // Keep the selected line in view when the keyboard moves it.
-  createEffect(
-    on(
-      () => list.selected(),
-      (i) => body?.querySelector<HTMLElement>(`[data-i="${i}"]`)?.scrollIntoView({ block: "nearest" }),
-      { defer: true },
-    ),
+  onChange(
+    () => list.selected(),
+    (i) => body?.querySelector<HTMLElement>(`[data-i="${i}"]`)?.scrollIntoView({ block: "nearest" }),
+    { defer: true },
   );
 
   return (
@@ -158,7 +163,7 @@ export function TypesTab() {
       >
         <div
           class="types"
-          tabIndex={0}
+          tabindex={0}
           ref={(e) => {
             body = e;
             ui.list = e;
@@ -174,8 +179,7 @@ export function TypesTab() {
               };
               return (
                 <div
-                  class="type-row"
-                  classList={{ ext: ln.kind === "ext", selected: list.selected() === i(), open: ln.kind === "cat" && (searching() || open().has(ln.cat.cat)) }}
+                  class={["type-row", { ext: ln.kind === "ext", selected: list.selected() === i(), open: ln.kind === "cat" && (searching() || open().has(ln.cat.cat)) }]}
                   data-i={i()}
                   onMouseDown={() => list.setSelected(i())}
                   onClick={() => activate(i())}

@@ -1,4 +1,4 @@
-import { createMemo, createSignal, Index, onCleanup, onMount, Show } from "solid-js";
+import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { ANALYZING_COLOR, category, FREE_COLOR } from "../categories";
 import { formatSize } from "../format";
 import { t } from "../i18n";
@@ -42,11 +42,11 @@ export function Grid(props: { data: GridData; onPick: (cat: number) => void }) {
   const [width, setWidth] = createSignal(0);
   const [hover, setHover] = createSignal<{ kind: CellKind; x: number; y: number } | null>(null);
 
-  onMount(() => {
+  onSettled(() => {
     setWidth(wrap.clientWidth);
     const ro = new ResizeObserver(() => setWidth(wrap.clientWidth));
     ro.observe(wrap);
-    onCleanup(() => ro.disconnect());
+    return () => ro.disconnect();
   });
 
   const cols = createMemo(() => columnsFor(width() || 980));
@@ -82,16 +82,15 @@ export function Grid(props: { data: GridData; onPick: (cat: number) => void }) {
           if (c && typeof c.kind === "number") props.onPick(c.kind);
         }}
       >
-        <Index each={cells()}>
+        <For each={cells()} keyed={false}>
           {(kind, i) => (
             <div
-              class="cell"
-              classList={{ analyzing: kind() === "analyzing" && props.data.scanning, pickable: typeof kind() === "number" }}
+              class={["cell", { analyzing: kind() === "analyzing" && props.data.scanning, pickable: typeof kind() === "number" }]}
               data-i={i}
               style={{ "background-color": colorOf(kind()), "--col": Math.floor(i / ROWS) }}
             />
           )}
-        </Index>
+        </For>
       </div>
       <Show when={hover()}>
         {(h) => (

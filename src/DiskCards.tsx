@@ -1,4 +1,4 @@
-import { Index, onCleanup, onMount, Show } from "solid-js";
+import { For, onSettled, Show } from "solid-js";
 import * as api from "./api";
 import { diskCards, freeLevel, freePercent, type DiskCard } from "./disks";
 import { formatSize } from "./format";
@@ -23,9 +23,8 @@ function Disk(props: { c: DiskCard }) {
   };
   return (
     <button
-      class="disk"
-      classList={{ pickable: c().indexed, current: !!c().letter && c().letter === headerLetter() }}
-      tabIndex={-1}
+      class={["disk", { pickable: c().indexed, current: !!c().letter && c().letter === headerLetter() }]}
+      tabindex={-1}
       onMouseDown={(e) => e.preventDefault()}
       onClick={pick}
     >
@@ -55,19 +54,21 @@ function Disk(props: { c: DiskCard }) {
 
 /** Under the grid in every tab: «Todos» and every local disk (Drive adds no room of its own), all on one line. */
 export function DiskCards() {
-  onMount(() => {
+  onSettled(() => {
     const timer = setInterval(() => {
       api
         .volumes()
         .then(setVolumeInfos)
         .catch(() => {});
     }, VOLUMES_MS);
-    onCleanup(() => clearInterval(timer));
+    return () => clearInterval(timer);
   });
   return (
     <div class="disks">
       {/* By position: the statuses change many times a second while indexing, and the disks stay put. */}
-      <Index each={diskCards(volumeInfos(), statuses())}>{(c) => <Disk c={c()} />}</Index>
+      <For each={diskCards(volumeInfos(), statuses())} keyed={false}>
+        {(c) => <Disk c={c()} />}
+      </For>
     </div>
   );
 }

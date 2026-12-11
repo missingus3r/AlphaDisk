@@ -82,7 +82,7 @@ En Linux cada disco se recorre con tu propio usuario (sin root ni lecturas cruda
 | Parte | Usa |
 | --- | --- |
 | Ventana y backend | [Tauri 2](https://tauri.app) (Rust) sobre WebView2 |
-| Interfaz | [SolidJS](https://www.solidjs.com) 1.9, TypeScript y Vite 8 |
+| Interfaz | [SolidJS](https://www.solidjs.com) 2.0, TypeScript y Vite 8 |
 | Índice y Windows | windows-sys y windows (MFT, diario USN, papelera, shell), rayon, winreg, twox-hash |
 | Linux | WebKitGTK, GIO (abrir, mostrar en Archivos, la papelera), libc (inotify, `lstat`, prioridad de E/S) |
 | Tests | Vitest y `cargo test` |

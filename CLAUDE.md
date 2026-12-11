@@ -1,7 +1,7 @@
 # AlphaDisk
 
 Búsqueda instantánea de archivos (tipo Everything) y uso del disco (tipo WizTree) para Windows y Linux.
-Tauri 2 + Rust + SolidJS. Diseño: `docs/es/specs/2026-11-24-alphadisk-design.md`.
+Tauri 2 + Rust + SolidJS 2.0 (`solid-js` + `@solidjs/web`, plugin `@solidjs/vite-plugin`). Diseño: `docs/es/specs/2026-11-24-alphadisk-design.md`.
 
 ## Estado
 
@@ -334,6 +334,18 @@ interfaz (`#[cfg_attr(not(windows), path = "…_linux.rs")]` en `lib.rs`, `index
   vivo) crecen de a 1/64 (`room`). Duplicar ~450 MB de columnas por un archivo nuevo comprometía otro tanto.
 - Mayúsculas Unicode (M20): `to_lowercase` no es la tabla de mayúsculas de NTFS. `İstanbul.txt` queda
   `i̇stanbul.txt` (con un punto combinante) y `istanbul` no lo encuentra. Bajo impacto; no se arregló.
+- **Solid 2.0: lo que se escribe se ve en el próximo flush.** `setX(v); x()` todavía devuelve el valor viejo: el
+  que lee justo después de escribir usa una variable propia (`totalNow`, `built` en Grandes, el bloque bajo el
+  mouse en el Mapa) o un setter con función (`setX((prev) => …)`, que encadena sobre lo pendiente: las marcas de
+  `store.ts`). En los tests, `flush()` después de escribir. `listState().count` es un número común porque solo lo
+  lee el teclado.
+- **Efectos de Solid 2.0:** `createEffect(compute, apply)`. Para «cuando cambia esto, hacé aquello» está
+  `onChange(deps, fn)` en `src/reactive.ts` (como el `on()` de 1.x: solo sigue `deps`, lo que `fn` lee no cuenta).
+  La segunda función de un efecto solo puede devolver `undefined` o una función de limpieza: otra cosa (una
+  promesa, un booleano) frena toda la reactividad de la app. Estado que sale de otro se deriva (`settled` de
+  Buscar), no se escribe desde un efecto. Listas que llegan como objetos nuevos en cada carga (Apps, migas, cambios
+  del aviso) van con `<For keyed={false}>`. `onMount` pasó a ser `onSettled` (la limpieza se devuelve). Los tests
+  corren con el build de navegador de Solid: no poner `environment: "node"` en `vitest.config.ts`.
 
 ## Reglas del motor (no romper)
 
