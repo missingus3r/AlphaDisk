@@ -15,8 +15,10 @@ import { Legend } from "./Legend";
 import { nextGroupMode } from "./list/group";
 import type { VolumeStatus } from "./model";
 import { ShortcutBar } from "./ShortcutBar";
+import { version as appVersion } from "../package.json";
 import {
   activators,
+  changelogOpen,
   clearMarks,
   filter,
   folderInfo,
@@ -33,6 +35,7 @@ import {
   moveSelection,
   pickerOpen,
   recyclers,
+  setChangelogOpen,
   setElevated,
   setFilter,
   setGroupMode,
@@ -57,6 +60,7 @@ import { ProjectsTab } from "./tabs/ProjectsTab";
 import { SearchTab } from "./tabs/SearchTab";
 import { TypesTab } from "./tabs/TypesTab";
 import { TitleBar } from "./TitleBar";
+import { ChangelogModal } from "./widgets/ChangelogModal";
 import { ConfirmModal } from "./widgets/ConfirmModal";
 import { pendingConfirm } from "./widgets/confirm";
 import { ToastHost } from "./widgets/ToastHost";
@@ -150,6 +154,13 @@ function onKey(e: KeyboardEvent) {
     if (e.key === "Escape" || e.key === "?") {
       e.preventDefault();
       setHelpOpen(false);
+    }
+    return;
+  }
+  if (changelogOpen()) {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      setChangelogOpen(false);
     }
     return;
   }
@@ -273,6 +284,9 @@ export default function App() {
         </Show>
       </Show>
       <HelpOverlay />
+      <Show when={changelogOpen()}>
+        <ChangelogModal current={appVersion} />
+      </Show>
       <ToastHost />
       <ConfirmModal />
     </>

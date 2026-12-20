@@ -418,6 +418,7 @@ pasó de 109 B a **68,9 B por entrada (312 MB)**, y las búsquedas quedaron igua
   - tras perder el vigilante, el encabezado dice «Indexado, sin cambios en vivo» aunque los cambios se apliquen.
 - `remove` deja en `big` la línea de un archivo muerto (pocos bytes; el índice guardado no la lleva).
 - La búsqueda «e» (3 M de resultados) sigue por encima de los 50 ms del diseño original (162 ms).
+- Pie y Novedades (como en AlphaTerm): `src/ShortcutBar.tsx` muestra a la derecha la versión (`app_info` en Rust con commit `+` si había cambios sin commitear, fecha y ruta del exe desde `src-tauri/build.rs`) y el botón `✦ Novedades` (`src/widgets/ChangelogModal.tsx`, `src/widgets/changelog.ts`). `scripts/changelog.mjs` (lógica en `scripts/changelog-lib.mjs`, tests en `scripts/changelog.test.mjs`) genera `src/generated/changelog.json` (en `.gitignore`) desde los tags `vX.Y.Z` al correr `dev`, `build`, `typecheck` y `test`. Los textos de la interfaz pasan por `t()`; la traducción de commits a `en`/`pt` (`src/i18n/changelog/<lang>.json` + `--faltan`) queda pendiente para cuando se agreguen las traducciones de la app.
 
 ## Global Constraints
 

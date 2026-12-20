@@ -317,6 +317,27 @@ pub async fn open_apps_settings() -> Result<(), String> {
     off_window(shell::open_apps_settings).await?
 }
 
+#[derive(serde::Serialize)]
+pub struct AppInfo {
+    pub version: &'static str,
+    /// Short commit; with "+" if there were uncommitted changes at build time.
+    pub commit: &'static str,
+    /// When it was built (unix, seconds).
+    pub built: u64,
+    /// Where the running executable is.
+    pub exe: String,
+}
+
+#[tauri::command]
+pub fn app_info() -> AppInfo {
+    AppInfo {
+        version: env!("CARGO_PKG_VERSION"),
+        commit: env!("ALPHADISK_COMMIT"),
+        built: env!("ALPHADISK_BUILT").parse().unwrap_or(0),
+        exe: std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

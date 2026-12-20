@@ -4,10 +4,10 @@
   "version": "0.2.4",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "vite build",
-    "typecheck": "tsc --noEmit",
-    "test": "vitest run",
+    "dev": "node scripts/changelog.mjs && vite",
+    "build": "node scripts/changelog.mjs && vite build",
+    "typecheck": "node scripts/changelog.mjs && tsc --noEmit",
+    "test": "node scripts/changelog.mjs && vitest run",
     "tauri": "tauri"
   },
   "dependencies": {

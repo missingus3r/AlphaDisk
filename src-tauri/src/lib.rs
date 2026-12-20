@@ -116,6 +116,7 @@ pub fn run() {
             commands::open_recycle_bin,
             commands::open_apps_settings,
             commands::set_marked,
+            commands::app_info,
             updates::update_status,
             updates::update_retry,
             updates::update_open_log

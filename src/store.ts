@@ -178,6 +178,8 @@ export const [volumeReset, setVolumeReset] = createSignal<{ letter: string; n: n
 export const resetsHeader = (r: { letter: string } | null): boolean => !!r && sameVolume(r.letter, headerLetter() ?? "");
 
 export const [helpOpen, setHelpOpen] = createSignal(false);
+/** «Novedades» (the changelog) from the bottom bar; while open the shortcuts are off and Esc closes it. */
+export const [changelogOpen, setChangelogOpen] = createSignal(false);
 /** The drive picker outside the first run (from the volume menu). */
 export const [pickerOpen, setPickerOpen] = createSignal(false);
 
